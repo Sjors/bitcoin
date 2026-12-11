@@ -10,6 +10,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from time import time
 
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.descriptors import descsum_create, split_key_expression
@@ -54,6 +55,7 @@ class MultisigWizardTest(BitcoinTestFramework):
             self.test_cli_wallet_source()
             self.test_cli_creation_cancellation()
             self.test_cli_sharing()
+            self.test_cli_timelocked_fallbacks()
             if self.is_external_signer_compiled():
                 self.test_external_musig_cli()
 
@@ -229,6 +231,11 @@ class MultisigWizardTest(BitcoinTestFramework):
                          f"musig({','.join(keys[:2])}){suffix}"]:
             assert_raises_message(ValueError, "may be spendable on its own", self.wizard.analyze_descriptor, wallet, f"tr({key_path},sortedmulti_a(2,{paths}))")
 
+        different_leaf = f"sortedmulti_a(2,{paths.replace(keys[0], stranger)})"
+        mismatched_tree = f"tr(musig({','.join(keys)}){suffix},{{sortedmulti_a(2,{paths}),{different_leaf}}})"
+        assert_raises_message(ValueError, "Every Taproot script path must use the same signer keys",
+                              self.wizard.analyze_descriptor, wallet, mismatched_tree)
+
         # TR descriptors generate same address regardless of key ordering
         reordered = descsum_create(
             f"tr(musig({','.join(reversed(keys))}){suffix},sortedmulti_a(2,{paths}))")
@@ -397,7 +404,7 @@ class MultisigWizardTest(BitcoinTestFramework):
             "1", "0", name, "1", "2", "n",
             "2", source_choice, "m/87'/1'/4'",
             "2", f"{pasted['origin']}{pasted['xpub']}", "n",
-            "n", "1", "source secret",
+            "n", "1", "n", "source secret",
         ]
         before = self.node.listwalletdir()
         cancelled = self.run_cli(new_inputs, expected_returncode=1)
@@ -415,7 +422,7 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert output.count("m/84'/1'/0'") == 1
         assert output.count("m/86'/1'/0'") == 1
         assert "Cosigner name" not in output
-        assert "Taproot spending requires the multisig script path." in output
+        assert "Taproot spending requires a multisig script path." in output
         assert "\n\nFirst receive address:" in output
         assert "walletdisplayaddress RPC" in output
         assert "the following warning is expected" in output.lower()
@@ -510,6 +517,88 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert f"Imported the descriptor into wallet {name!r}." in joined
         assert_equal(wallet.getnewaddress(address_type="bech32"), wallet.deriveaddresses(descriptor, 0)[0][0])
 
+    def test_cli_timelocked_fallbacks(self):
+        self.log.info("Assemble and join a MuSig2 policy with immediate, relative and absolute fallbacks")
+        name = "Timelocked Coordinator"
+        max_relative = self.wizard.SEQUENCE_LOCKTIME_MASK
+        absolute_height = self.node.getblockcount() + 106
+        absolute_time = int(time()) + 3600
+        output = self.run_cli([
+            "1", "0", name, "2", "2", "y",
+            "2", self.keys[0], "n", "2", self.keys[1], "n", "n",
+            "y", "C",
+            "y", "", "", "",
+            "y", "2", "3", "c",
+            "y", "", "", str(max_relative + 1), "",
+            "y", "", "", "2",
+            "y", "", "2", str(absolute_height),
+            "y", "", "3", str(self.wizard.MAX_ABSOLUTE_LOCKTIME + 1), str(absolute_time),
+            "n", "", "y", "n",
+        ])
+        assert_equal(output.count("Fallback cancelled."), 2)
+        assert "Script-path fallback 1 requires 2 of 2 signatures without a timelock." in output
+        assert f"Enter a number from 0 to {max_relative}." in output
+        assert f"Script-path fallback 2 requires 1 of 2 signatures after a relative delay of {max_relative} blocks." in output
+        assert f"Enter a number from {self.wizard.LOCKTIME_THRESHOLD} to {self.wizard.MAX_ABSOLUTE_LOCKTIME}." in output
+        assert "The Bitcoin Core GUI cannot spend through timelocked script paths." in output
+        descriptor = next(line for line in output.splitlines() if line.startswith("tr(musig("))
+        assert "sortedmulti_a(2," in descriptor
+        assert f"and_v(v:older({max_relative}),multi_a(1," in descriptor
+        assert f"and_v(v:after({absolute_time}),multi_a(1," in descriptor
+        policy = self.wizard.analyze_descriptor(self.node, descriptor)
+        assert_equal(policy["script_paths"], [
+            self.wizard.ScriptPath(2),
+            self.wizard.ScriptPath(1, "older", max_relative),
+            self.wizard.ScriptPath(1, "older", 2),
+            self.wizard.ScriptPath(1, "after", absolute_height),
+            self.wizard.ScriptPath(1, "after", absolute_time),
+        ])
+        choice = str(sorted(self.node.listwallets()).index("Bob") + 1)
+        joined = self.run_cli(["3", choice, descriptor, "n", "y"])
+        assert "Imported the descriptor into wallet 'Bob'." in joined
+        assert f"after block height {absolute_height}" in joined
+        assert f"Unix timestamp {absolute_time}" in joined
+        wallet = self.node.get_wallet_rpc("Bob")
+        address = wallet.getnewaddress(address_type="bech32m")
+        assert f"First receive address: {address}" in output
+        assert f"First receive address: {address}" in joined
+
+        self.log.info("Spend through all three types of timelocked fallback via RPC")
+        funder = self.node.get_wallet_rpc(self.default_wallet_name)
+        mining_address = funder.getnewaddress()
+        self.generatetoaddress(self.node, 101, mining_address)
+        relative_txid = funder.sendtoaddress(address, 0.01)
+        height_txid = funder.sendtoaddress(address, 0.01)
+        time_txid = funder.sendtoaddress(address, 0.01)
+        self.generatetoaddress(self.node, 1, mining_address)
+        coins = {coin["txid"]: coin["vout"] for coin in wallet.listunspent(addresses=[address])}
+
+        def sign_fallback(txid, sequence, locktime):
+            psbt = self.node.createpsbt(
+                [{"txid": txid, "vout": coins[txid], "sequence": sequence}],
+                [{funder.getnewaddress(): 0.009}], locktime,
+            )
+            result = wallet.walletprocesspsbt(psbt)
+            assert result["complete"], result
+            return result["hex"]
+
+        relative = sign_fallback(relative_txid, 2, 0)
+        block_height = sign_fallback(height_txid, 0xFFFFFFFE, absolute_height)
+        timestamp = sign_fallback(time_txid, 0xFFFFFFFE, absolute_time)
+        assert_equal(self.node.testmempoolaccept([relative])[0]["reject-reason"], "non-BIP68-final")
+        assert_equal(self.node.testmempoolaccept([block_height])[0]["reject-reason"], "non-final")
+        assert_equal(self.node.testmempoolaccept([timestamp])[0]["reject-reason"], "non-final")
+        self.generatetoaddress(self.node, 1, mining_address)
+        self.node.sendrawtransaction(relative)
+        self.generatetoaddress(self.node, absolute_height - self.node.getblockcount(), mining_address)
+        self.node.sendrawtransaction(block_height)
+        self.node.setmocktime(absolute_time + 1)
+        try:
+            self.generatetoaddress(self.node, 6, mining_address)
+            self.node.sendrawtransaction(timestamp)
+        finally:
+            self.node.setmocktime(0)
+
     def test_external_musig_cli(self):
         self.log.info("Set up key-path-only MuSig2 with both manual and connected external keys")
         external = self.node.get_wallet_rpc(self.wizard.create_wallet(self.node, "External key source"))
@@ -602,7 +691,7 @@ else:
             "3", "1", "",
             "y", "1", "",
             "y", "2", self.keys[0], "n",
-            "n", "y", "2",
+            "n", "y", "2", "", "", "n",
             "1", "y", "y", "n",
         ], "--hwi", shlex.join([sys.executable, str(mock_hwi)]))
         assert f"{name!r} ({len(original_descriptors)} descriptors, private keys enabled)" in device_output
@@ -617,7 +706,7 @@ else:
         assert f"1. Ledger Nano X ({manual_fingerprint})" in device_output
         assert f"2. Trezor Safe 3 ({fingerprint})" in device_output
 
-        assert "Script-path fallback requires 2 of 4 signatures." in device_output
+        assert "Script-path fallback 1 requires 2 of 4 signatures without a timelock." in device_output
         for name, output, cosigner_keys, own_index, prior in (
             ("Manual MuSig", manual_output, [manual_key], 0, set()),
             ("Connected MuSig", device_output, [device_key, manual_key, self.keys[0]], 2, original_descriptors),

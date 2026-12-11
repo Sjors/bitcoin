@@ -6,6 +6,8 @@
 
 import argparse
 from contextlib import nullcontext
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from getpass import getpass
 from itertools import count
 import json
@@ -21,6 +23,7 @@ from test_framework.address import base58_to_byte  # noqa: E402
 from test_framework.descriptors import (  # noqa: E402
     descsum_create,
     descriptor_args,
+    split_descriptor_args,
     split_key_expression,
 )
 from test_framework.extendedkey import BIP32_HARDENED  # noqa: E402
@@ -28,7 +31,11 @@ from test_framework.key import (  # noqa: E402
     H_POINT as NUMS_H,
     NUMS_H_XPUB,
 )
-from test_framework.script import hash160  # noqa: E402
+from test_framework.script import (  # noqa: E402
+    LOCKTIME_THRESHOLD,
+    SEQUENCE_LOCKTIME_MASK,
+    hash160,
+)
 from test_framework.wallet_util import WalletUnlock  # noqa: E402
 
 KEY_PATH_MUSIG = "musig"
@@ -40,6 +47,28 @@ MAX_KEYS = {"bech32": 20, "bech32m": 999}
 MULTIPATH_SUFFIX = "/<0;1>/*"
 # Matches DEFAULT_KEYPOOL_SIZE in src/wallet/scriptpubkeyman.h.
 DEFAULT_KEYPOOL_SIZE = 1000
+# Miniscript after() requires a positive signed 32-bit value.
+MAX_ABSOLUTE_LOCKTIME = (1 << 31) - 1
+
+
+@dataclass(frozen=True)
+class ScriptPath:
+    threshold: int
+    lock: str | None = None
+    locktime: int = 0
+
+
+def check_script_path(path, key_count):
+    if not 1 <= path.threshold <= key_count:
+        raise ValueError(f"The threshold must be between 1 and {key_count}, {path.threshold} was provided")
+    if path.lock is None and path.locktime == 0:
+        return
+    if path.lock == "older" and 1 <= path.locktime <= SEQUENCE_LOCKTIME_MASK:
+        return
+    if path.lock == "after" and 1 <= path.locktime <= MAX_ABSOLUTE_LOCKTIME:
+        return
+    raise ValueError("Invalid script-path locktime. Use a relative block delay or an absolute block height or timestamp.")
+
 
 def setup(name):
     """init a new multisig wallet."""
@@ -140,7 +169,16 @@ def add_cosigner(rpc, setup, name, key, *, account=0, derivation=None, external_
     setup["cosigners"].append(cosigner)
     return warnings
 
-def build_descriptor(keys, threshold, address_type, *, key_path_only=False, use_musig=True):
+def build_taproot_tree(leaves):
+    if not leaves:
+        raise ValueError("A Taproot script tree needs at least one leaf.")
+    if len(leaves) == 1:
+        return leaves[0]
+    middle = len(leaves) // 2
+    return "{" + build_taproot_tree(leaves[:middle]) + "," + build_taproot_tree(leaves[middle:]) + "}"
+
+
+def build_descriptor(keys, threshold, address_type, *, key_path_only=False, use_musig=True, script_paths=None):
     """Build the descriptor string, without its checksum."""
     if key_path_only:
         return f"tr(musig({','.join(keys)}){MULTIPATH_SUFFIX})"
@@ -150,10 +188,20 @@ def build_descriptor(keys, threshold, address_type, *, key_path_only=False, use_
         # and checksum this descriptor.
         return f"wsh(sortedmulti({threshold},{paths}))"
     internal = f"musig({','.join(keys)}){MULTIPATH_SUFFIX}" if use_musig else NUMS_H
-    return f"tr({internal},sortedmulti_a({threshold},{paths}))"
+    if script_paths is None:
+        script_paths = [ScriptPath(threshold)]
+    leaves = []
+    for path in script_paths:
+        if path.lock is None:
+            leaves.append(f"sortedmulti_a({path.threshold},{paths})")
+        else:
+            # Miniscript supports multi_a(), while sortedmulti_a() is a
+            # standalone Taproot leaf descriptor.
+            leaves.append(f"and_v(v:{path.lock}({path.locktime}),multi_a({path.threshold},{paths}))")
+    return f"tr({internal},{build_taproot_tree(leaves)})"
 
 
-def assemble(rpc, setup, threshold, address_type="bech32", *, key_path_only=False, use_musig=True):
+def assemble(rpc, setup, threshold, address_type="bech32", *, key_path_only=False, use_musig=True, script_paths=None):
     """Build the shared descriptor from the collected keys.
 
     address_type is "bech32" for native SegWit or "bech32m" for Taproot.
@@ -170,13 +218,20 @@ def assemble(rpc, setup, threshold, address_type="bech32", *, key_path_only=Fals
         raise ValueError("A multisig requires at least 2 keys")
     if not key_path_only and n > MAX_KEYS[address_type]:
         raise ValueError(f"A multisig cannot have more than {MAX_KEYS[address_type]} keys, {n} were provided")
-    if threshold < 1 or threshold > n:
+    if not 1 <= threshold <= n:
         raise ValueError(f"The threshold must be between 1 and {n}, {threshold} was provided")
-
     if key_path_only and (address_type != "bech32m" or not use_musig or threshold != n):
         raise ValueError("A MuSig2 key-path-only setup requires all participants to sign.")
+    if script_paths is not None:
+        if address_type != "bech32m" or key_path_only or not script_paths:
+            raise ValueError("Script paths require a Taproot policy with at least one leaf.")
+        for path in script_paths:
+            check_script_path(path, n)
+        threshold = script_paths[0].threshold
 
-    descriptor = build_descriptor(keys, threshold, address_type, key_path_only=key_path_only, use_musig=use_musig)
+    descriptor = build_descriptor(
+        keys, threshold, address_type, key_path_only=key_path_only, use_musig=use_musig, script_paths=script_paths,
+    )
 
     try:
         info = rpc.getdescriptorinfo(descriptor)
@@ -189,6 +244,7 @@ def assemble(rpc, setup, threshold, address_type="bech32", *, key_path_only=Fals
     setup["type"] = address_type
     setup["descriptor"] = descsum_create(descriptor)
     return setup["descriptor"]
+
 
 def parse_multi(expression, node):
     """Parse a sortedmulti(k,key,...) or sortedmulti_a(k,key,...) node."""
@@ -218,12 +274,34 @@ def xpub_data(key):
     return data
 
 
-def analyze_descriptor(rpc, descriptor):
-    """Extract the spending policy from wsh(sortedmulti(...)) or tr(KEY,sortedmulti_a(...)).
+def taproot_leaves(tree):
+    if tree.startswith("{"):
+        left, right = split_descriptor_args(tree[1:-1])
+        yield from taproot_leaves(left)
+        yield from taproot_leaves(right)
+    else:
+        yield tree
 
-    An N-of-N Taproot descriptor may also use only a MuSig2 key path.
-    With a script path, KEY must aggregate every leaf key or be the NUMS point.
-    The returned descriptor body uses h for hardened markers and omits the checksum.
+
+def parse_script_path(leaf):
+    args = descriptor_args(leaf, "and_v")
+    if args is None:
+        threshold, keys = parse_multi(leaf, "sortedmulti_a")
+        return ScriptPath(threshold), keys
+    if len(args) != 2 or not (lock := re.fullmatch(r"v:(older|after)\(([0-9]+)\)", args[0])):
+        raise ValueError("Expected a single relative or absolute locktime in the Taproot leaf")
+    threshold, keys = parse_multi(args[1], "multi_a")
+    path = ScriptPath(threshold, lock[1], int(lock[2]))
+    check_script_path(path, len(keys))
+    return path, keys
+
+
+def analyze_descriptor(rpc, descriptor):
+    """Extract the spending policy from a shared native SegWit or Taproot descriptor.
+
+    Taproot leaves must all use the same signer keys. The internal key must
+    aggregate those keys or be the NUMS point. An N-of-N MuSig2 descriptor may
+    also use the key path alone.
     """
     try:
         info = rpc.getdescriptorinfo(descriptor)
@@ -241,7 +319,8 @@ def analyze_descriptor(rpc, descriptor):
         if len(script) != 1:
             raise ValueError("wsh() takes a single script")
         threshold, keys = parse_multi(script[0], "sortedmulti")
-        return {"address_type": "bech32", "threshold": threshold, "keys": keys, "key_path": None, "descriptor": body}
+        return {"address_type": "bech32", "threshold": threshold, "keys": keys, "key_path": None,
+                "script_paths": [], "descriptor": body}
 
     tree = descriptor_args(body, "tr")
     if tree is None:
@@ -250,21 +329,25 @@ def analyze_descriptor(rpc, descriptor):
     participants = None
     if internal.endswith(MULTIPATH_SUFFIX):
         participants = descriptor_args(internal.removesuffix(MULTIPATH_SUFFIX), "musig")
+    if participants is not None and len({xpub_data(key)[-32:] for key in participants}) != len(participants):
+        raise ValueError("Every MuSig2 participant must have a distinct key.")
     if len(tree) == 1:
         if participants is None or len(participants) < 2:
             raise ValueError("Expected a ranged MuSig2 key path with at least two keys.")
-        if len({xpub_data(key)[-32:] for key in participants}) != len(participants):
-            raise ValueError("Every MuSig2 participant must have a distinct key.")
         return {
             "address_type": "bech32m",
             "threshold": len(participants),
             "keys": participants,
             "key_path": KEY_PATH_MUSIG,
+            "script_paths": [],
             "descriptor": body,
         }
     if len(tree) != 2:
-        raise ValueError("Taproot descriptor must be tr(KEY,sortedmulti_a(...))")
-    threshold, keys = parse_multi(tree[1], "sortedmulti_a")
+        raise ValueError("Expected a Taproot key and a script tree")
+    script_paths, leaf_keys = zip(*(parse_script_path(leaf) for leaf in taproot_leaves(tree[1])))
+    keys = leaf_keys[0]
+    if any(sorted(other) != sorted(keys) for other in leaf_keys[1:]):
+        raise ValueError("Every Taproot script path must use the same signer keys.")
     if participants is not None and sorted(participants) == sorted(keys):
         # MuSigPubkeyProvider sorts the participants before aggregating them
         # (BIP 390), so the order they are written in does not matter.
@@ -273,7 +356,8 @@ def analyze_descriptor(rpc, descriptor):
         key_path = KEY_PATH_NUMS
     else:
         raise ValueError("Taproot key path is neither musig() of exactly the keys in the leaf nor the NUMS point, so it may be spendable on its own")
-    return {"address_type": "bech32m", "threshold": threshold, "keys": keys, "key_path": key_path, "descriptor": body}
+    return {"address_type": "bech32m", "threshold": script_paths[0].threshold, "keys": keys, "key_path": key_path,
+            "script_paths": list(script_paths), "descriptor": body}
 
 
 def unused_hdkeys(rpc):
@@ -337,6 +421,7 @@ def verify(rpc, setup, *, master_xpub=None, owned_keys=None):
                       for key in policy["keys"]],
         "holds_your_key": bool(ours),
         "key_path": policy["key_path"],
+        "script_paths": policy["script_paths"],
         "first_address": receive[0],
     }
 
@@ -419,10 +504,13 @@ def ask(prompt, *, secret=False):
     return answer
 
 
-def ask_number(prompt, minimum, maximum=None):
+def ask_number(prompt, minimum, maximum=None, *, default=None, cancellable=False):
     while True:
+        answer = ask(prompt).strip()
+        if cancellable and answer.lower() == "c":
+            return None
         try:
-            number = int(ask(prompt))
+            number = default if not answer and default is not None else int(answer)
             if number >= minimum and (maximum is None or number <= maximum):
                 return number
         except ValueError:
@@ -645,7 +733,7 @@ def choose_address_type(chain):
         return "bech32", False
 
     print("MuSig2 is N-of-N. All cosigners must sign together through the Taproot key path. "
-          "You can add a separate M-of-N script-path fallback after collecting keys.")
+          "You can add M-of-N script-path fallbacks after collecting keys.")
     print("Warning: Spending with external MuSig2 signers requires additional wallet software. "
           "Bitcoin Core and HWI cannot yet sign that way.")
     if chain == "main":
@@ -653,14 +741,68 @@ def choose_address_type(chain):
     return "bech32m", confirm("Use MuSig2?")
 
 
-def choose_threshold(address_type, use_musig, total):
+def choose_script_path(total, *, first):
+    print("Enter C or press Ctrl+C to cancel this fallback.")
+    threshold_default = total if first else total - 1
+    threshold = ask_number(
+        f"Signatures required for the fallback [1–{total}, default {threshold_default}]: ",
+        1, total, default=threshold_default, cancellable=True,
+    )
+    if threshold is None:
+        return None
+    print("1. Relative block delay (0 for immediate spending)\n"
+          "2. Absolute block height\n"
+          "3. Absolute time (Unix timestamp in seconds)")
+    lock = ask_number("Locktime type [1–3, default 1]: ", 1, 3, default=1, cancellable=True)
+    if lock is None:
+        return None
+    if lock == 1:
+        delay_default = 0 if first else SEQUENCE_LOCKTIME_MASK
+        delay = ask_number(
+            f"Relative locktime in blocks [0–{SEQUENCE_LOCKTIME_MASK}, default {delay_default}]: ",
+            0, SEQUENCE_LOCKTIME_MASK, default=delay_default, cancellable=True,
+        )
+        return None if delay is None else ScriptPath(threshold, "older" if delay else None, delay)
+    if lock == 2:
+        locktime = ask_number(
+            f"Absolute block height [1–{LOCKTIME_THRESHOLD - 1}]: ",
+            1, LOCKTIME_THRESHOLD - 1, cancellable=True,
+        )
+    else:
+        locktime = ask_number(
+            f"Absolute Unix timestamp [{LOCKTIME_THRESHOLD}–{MAX_ABSOLUTE_LOCKTIME}]: ",
+            LOCKTIME_THRESHOLD, MAX_ABSOLUTE_LOCKTIME, cancellable=True,
+        )
+    return None if locktime is None else ScriptPath(threshold, "after", locktime)
+
+
+def choose_spending_policy(address_type, use_musig, total):
+    paths = []
     if not use_musig:
-        return ask_number("Number of signatures required: ", 1, total), False
+        threshold = ask_number("Number of signatures required: ", 1, total)
+        if address_type == "bech32":
+            return threshold, False, None
+        paths.append(ScriptPath(threshold))
+
     if total > MAX_KEYS[address_type]:
         print(f"A Taproot script-path fallback supports up to {MAX_KEYS[address_type]} keys.")
-    elif confirm("Add a script-path fallback?"):
-        return ask_number("Signatures required for the fallback: ", 1, total), False
-    return total, True
+    else:
+        while confirm("Add another script-path fallback?" if paths else "Add a script-path fallback?"):
+            try:
+                path = choose_script_path(total, first=not paths)
+            except KeyboardInterrupt:
+                path = None
+                print()
+            if path is None:
+                print("Fallback cancelled.")
+            elif path in paths:
+                print("That script path is already present.")
+            else:
+                paths.append(path)
+
+    if not paths:
+        return total, True, None
+    return paths[0].threshold, False, paths
 
 
 def loaded_signing_wallets(rpc, *, exclude=None):
@@ -783,7 +925,7 @@ def assemble_setup(rpc, chain, hwi_command, created_wallets):
         keys = {xpub_data(cosigner["key"])[-32:] for cosigner in state["cosigners"]}
         if len(keys) != len(state["cosigners"]):
             raise ValueError("Every MuSig2 participant must have a distinct key.")
-    threshold, key_path_only = choose_threshold(address_type, use_musig, total)
+    threshold, key_path_only, script_paths = choose_spending_policy(address_type, use_musig, total)
 
     external_signer = any(cosigner.get("external_signer", False) for cosigner in state["cosigners"])
     destination = rpc.wallet(name) if existing else None
@@ -826,7 +968,9 @@ def assemble_setup(rpc, chain, hwi_command, created_wallets):
             print(warning)
         state["cosigners"].insert(index, state["cosigners"].pop())
 
-    assemble(rpc, state, threshold, address_type, use_musig=use_musig, key_path_only=key_path_only)
+    assemble(
+        rpc, state, threshold, address_type, use_musig=use_musig, key_path_only=key_path_only, script_paths=script_paths,
+    )
     viewed = review_and_import(
         rpc, state, destination_name, destination, created_wallets, source=source if holds_key else None,
         source_master=source_master, own_key=own_key, passphrase=passphrase, external_signer=external_signer,
@@ -983,6 +1127,17 @@ def resume_shared_setup(rpc, chain, hwi_command, created_wallets):
     )
 
 
+def describe_locktime(path):
+    if path.lock is None:
+        return "without a timelock"
+    if path.lock == "older":
+        return f"after a relative delay of {path.locktime} blocks"
+    if path.locktime < LOCKTIME_THRESHOLD:
+        return f"after block height {path.locktime}"
+    timestamp = datetime.fromtimestamp(path.locktime, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return f"once the chain's median time passes {timestamp} (Unix timestamp {path.locktime})"
+
+
 def review_and_import(rpc, state, destination_name, destination, created_wallets, *,
                       source=None, source_master=None, own_key=None, passphrase=None, external_signer=False):
     summary = verify(rpc, state, owned_keys={own_key} if own_key is not None else set())
@@ -992,14 +1147,22 @@ def review_and_import(rpc, state, destination_name, destination, created_wallets
     address_type = "Native SegWit" if summary["type"] == "bech32" else "Taproot"
     count = len(summary["cosigners"])
     threshold = summary["threshold"]
-    if summary["key_path"] == KEY_PATH_MUSIG:
+    uses_musig = summary["key_path"] == KEY_PATH_MUSIG
+    paths = summary["script_paths"]
+    if uses_musig:
         print(f"{count}-of-{count} Taproot MuSig2")
-        if len(descriptor_args(state["descriptor"], "tr")) > 1:
-            print(f"Script-path fallback requires {threshold} of {count} signatures.")
     else:
         print(f"{threshold}-of-{count} {address_type}")
         if summary["key_path"] == KEY_PATH_NUMS:
-            print("Taproot spending requires the multisig script path.")
+            print("Taproot spending requires a multisig script path.")
+    timelocked = any(path.lock is not None for path in paths)
+    if uses_musig or len(paths) > 1 or timelocked:
+        label = "Script-path fallback" if uses_musig else "Script path"
+        for number, path in enumerate(paths, 1):
+            print(f"{label} {number} requires {path.threshold} of {count} signatures {describe_locktime(path)}.")
+    if timelocked:
+        print("The Bitcoin Core GUI cannot spend through timelocked script paths. "
+              "Use RPCs or compatible external wallet software.")
     for cosigner in summary["cosigners"]:
         label = f"{cosigner['name']} " if cosigner["name"] else ""
         own = " (your signing key)" if cosigner["yours"] else ""
