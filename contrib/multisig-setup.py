@@ -11,6 +11,7 @@ from itertools import count
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
@@ -51,7 +52,7 @@ def setup(name):
     }
 
 
-def create_wallet(rpc, name, *, holds_key=True, passphrase=None):
+def create_wallet(rpc, name, *, holds_key=True, passphrase=None, external_signer=False):
     """Create the local wallet for multisig wallet name.
 
     A participant that contributes a key needs private keys enabled, both to hold that key and to sign.
@@ -62,6 +63,8 @@ def create_wallet(rpc, name, *, holds_key=True, passphrase=None):
     if passphrase is not None and not holds_key:
         raise ValueError("passphrase only applies to a wallet that holds a key")
     options = {} if passphrase is None else {"passphrase": passphrase}
+    if external_signer:
+        options["external_signer"] = True
     rpc.createwallet(wallet_name=name, blank=True, disable_private_keys=not holds_key, **options)
     return name
 
@@ -109,13 +112,15 @@ def validate_key(rpc, key, *, account=0, derivation=None):
     return canonical
 
 
-def add_cosigner(rpc, setup, name, key, *, account=0, derivation=None):
+def add_cosigner(rpc, setup, name, key, *, account=0, derivation=None, external_signer=False, device=None):
     """Record a validated cosigner by name and return any warnings.
 
     Cosigner names live in the setup. #36126 would let the wallet persist
     labels for master keys it knows.
     """
     canonical = validate_key(rpc, key, account=account, derivation=derivation)
+    if external_signer:
+        check_external_xpub(canonical)
     if any(cosigner["name"] == name for cosigner in setup["cosigners"]):
         raise ValueError(f"There is already a cosigner called {name}")
     fingerprint, _, xpub = split_key_expression(canonical)
@@ -128,6 +133,10 @@ def add_cosigner(rpc, setup, name, key, *, account=0, derivation=None):
             warnings.append(f"Key has the same fingerprint as {cosigner['name']}")
 
     cosigner = {"name": name, "key": canonical}
+    if external_signer:
+        cosigner["external_signer"] = True
+    if device is not None:
+        cosigner["device"] = device
     setup["cosigners"].append(cosigner)
     return warnings
 
@@ -317,7 +326,7 @@ def verify(rpc, setup, *, master_xpub=None, owned_keys=None):
     if owned_keys is None:
         owned_keys = {own["key"] for own in find_own_key(rpc, policy["keys"], master_xpub=master_xpub)}
     ours = owned_keys.intersection(policy["keys"])
-    names = {cosigner["key"]: cosigner["name"] for cosigner in setup["cosigners"]}
+    names = {cosigner["key"]: cosigner.get("device", cosigner["name"]) for cosigner in setup["cosigners"]}
     receive, _change = rpc.deriveaddresses(setup["descriptor"], 0)
 
     return {
@@ -440,8 +449,9 @@ def new_wallet_name(rpc):
         print("Enter an unused name for the new wallet.")
 
 
-def choose_wallet(rpc):
-    names = sorted(rpc.listwallets())
+def choose_wallet(rpc, *, watch_only=False):
+    names = sorted(name for name in rpc.listwallets()
+                   if not watch_only or not rpc.wallet(name).getwalletinfo()["private_keys_enabled"])
     print("0. Create a new wallet")
     if names:
         print("\nUse an existing wallet:")
@@ -497,11 +507,26 @@ def choose_wallet_type(rpc, name, existing):
     return ask_number("New wallet type [1–2]: ", 1, 2) == 1
 
 
-def create_setup_wallet(rpc, name, created_wallets, *, holds_key):
+def create_setup_wallet(rpc, name, created_wallets, *, holds_key, external_signer):
     passphrase = new_wallet_passphrase() if holds_key else None
-    create_wallet(rpc, name, holds_key=holds_key, passphrase=passphrase)
+    create_wallet(rpc, name, holds_key=holds_key, passphrase=passphrase, external_signer=external_signer)
     created_wallets.append(name)
     return rpc.wallet(name), passphrase
+
+
+def call_hwi(command, *args):
+    try:
+        result = subprocess.run([*command, *args], capture_output=True, text=True)
+    except FileNotFoundError as error:
+        raise ValueError("HWI was not found. Use --hwi to select it.") from error
+    try:
+        response = json.loads(result.stdout)
+    except ValueError as error:
+        raise RuntimeError(f"HWI did not return JSON. {result.stderr.strip()}") from error
+    message = response.get("error") if isinstance(response, dict) else None
+    if result.returncode or message:
+        raise RuntimeError(f"HWI: {message or result.stderr.strip() or 'command failed'}")
+    return response
 
 
 def prompt_derivation(chain, wallet=None):
@@ -533,6 +558,62 @@ def parse_derivation(path):
     return derivation
 
 
+def select_hardware_wallet(chain, hwi_command):
+    while True:
+        devices = call_hwi(hwi_command, "--chain", chain, "enumerate")
+        if not isinstance(devices, list):
+            raise ValueError("HWI did not return a list of hardware wallets.")
+        devices = [
+            device for device in devices
+            if isinstance(device, dict)
+            and not device.get("error")
+            and isinstance(device.get("fingerprint"), str)
+            and re.fullmatch(r"[a-fA-F0-9]{8}", device["fingerprint"])
+        ]
+        if not devices:
+            ask("Connect and unlock your hardware wallets, then press Enter. ")
+            continue
+
+        for index, device in enumerate(devices, 1):
+            model = device.get("model") or device.get("type") or "Hardware wallet"
+            location = f" — {device['path']!r}" if device.get("path") else ""
+            print(f"{index}. {model} ({device['fingerprint']}){location}")
+        answer = ask(f"Hardware wallet [1–{len(devices)} or R to refresh]: ").strip()
+        if answer.lower() == "r":
+            continue
+        try:
+            choice = int(answer)
+        except ValueError:
+            pass
+        else:
+            if 1 <= choice <= len(devices):
+                device = devices[choice - 1]
+                break
+        print(f"Enter a number from 1 to {len(devices)}, or R to refresh.")
+
+    fingerprint = device["fingerprint"]
+    model = device.get("model") or device.get("type") or "Hardware wallet"
+    # HWI's fingerprint selector returns the first matching device. Use its
+    # type and path when available to address the chosen device directly.
+    if device.get("type") and device.get("path"):
+        return fingerprint, model, ["--device-type", device["type"], "--device-path", device["path"]]
+    if sum(other["fingerprint"].lower() == fingerprint.lower() for other in devices) > 1:
+        raise ValueError("Disconnect the other hardware wallet with this fingerprint.")
+    return fingerprint, model, ["--fingerprint", fingerprint]
+
+
+def read_hardware_key(chain, hwi_command):
+    # The external-signer derivation work tracked in #35645 could let
+    # the wizard fetch the device's account xpub through Core RPC.
+    fingerprint, model, selector = select_hardware_wallet(chain, hwi_command)
+    derivation = prompt_derivation(chain)
+    response = call_hwi(hwi_command, *selector, "--chain", chain, "getxpub", derivation)
+    xpub = response.get("xpub") if isinstance(response, dict) else None
+    if not isinstance(xpub, str) or not xpub:
+        raise ValueError("HWI did not return an xpub for that derivation path.")
+    return f"[{fingerprint.lower()}{derivation[1:]}]{xpub}", derivation, model
+
+
 def paste_key(chain):
     key = ask("Paste an xpub or [fingerprint/path]xpub: ").strip()
     if key.startswith("["):
@@ -546,7 +627,18 @@ def paste_key(chain):
     return f"[{fingerprint.lower()}{derivation[1:]}]{key}", derivation
 
 
-def choose_address_type():
+def check_external_xpub(key):
+    """Check that the exported account xpub matches the origin's depth and last index."""
+    _, derivation, _ = split_key_expression(key)
+    data = xpub_data(key)
+    steps = derivation.split("/")
+    step = steps[-1]
+    index = int(step.removesuffix("h")) + (BIP32_HARDENED if step.endswith("h") else 0)
+    if data[3] != len(steps) or int.from_bytes(data[8:12], "big") != index:
+        raise ValueError("The xpub depth or child index does not match the selected derivation path.")
+
+
+def choose_address_type(chain):
     print("1. Native SegWit\n2. Taproot")
     is_taproot = ask_number("Address type [1–2]: ", 1, 2) == 2
     if not is_taproot:
@@ -554,6 +646,10 @@ def choose_address_type():
 
     print("MuSig2 is N-of-N. All cosigners must sign together through the Taproot key path. "
           "You can add a separate M-of-N script-path fallback after collecting keys.")
+    print("Warning: Spending with external MuSig2 signers requires additional wallet software. "
+          "Bitcoin Core and HWI cannot yet sign that way.")
+    if chain == "main":
+        print("Try the full workflow on a test network before using it with mainnet funds.")
     return "bech32m", confirm("Use MuSig2?")
 
 
@@ -579,7 +675,7 @@ def choose_source_wallet(wallets):
     return wallets[choice - 1]
 
 
-def collect_cosigners(rpc, state, holds_key, chain, *, existing, maximum):
+def collect_cosigners(rpc, state, holds_key, chain, hwi_command, *, existing, maximum):
     """Collect public keys and reserve a slot for a key derived by Bitcoin Core."""
     local = None
     wallets = loaded_signing_wallets(rpc, exclude=state["name"]) if holds_key else []
@@ -607,7 +703,8 @@ def collect_cosigners(rpc, state, holds_key, chain, *, existing, maximum):
                 if wallets:
                     sources.append(("wallet", "Obtain key from existing (loaded) wallet"))
             if not require_wallet_key:
-                sources.append(("paste", "Paste an xpub"))
+                sources.extend([("hardware", "Read the xpub from a connected hardware wallet"),
+                                ("paste", "Paste an xpub")])
             for index, (_, label) in enumerate(sources, 1):
                 print(f"{index}. {label}")
             choice = ask_number(f"Key source [1–{len(sources)}]: ", 1, len(sources))
@@ -623,8 +720,16 @@ def collect_cosigners(rpc, state, holds_key, chain, *, existing, maximum):
                     local = (number - 1, prompt_derivation(chain, wallet), source_name)
                     break
 
-                key, derivation = paste_key(chain)
-                warnings = add_cosigner(rpc, state, f"Signer {number}", key, derivation=derivation)
+                device = None
+                if key_source == "hardware":
+                    key, derivation, device = read_hardware_key(chain, hwi_command)
+                    external = True
+                else:
+                    key, derivation = paste_key(chain)
+                    external = confirm("Use this key with an external signer on this node?")
+                warnings = add_cosigner(
+                    rpc, state, f"Signer {number}", key, derivation=derivation, external_signer=external, device=device,
+                )
                 for warning in warnings:
                     print(warning)
             except ValueError as error:
@@ -639,7 +744,7 @@ def report_created_wallets(created_wallets, *, file=None):
         print(f"Wallet {name!r} was created. Select it to resume setup.", file=file)
 
 
-def run_wizard(rpc, expected_chain, created_wallets):
+def run_wizard(rpc, expected_chain, hwi_command, created_wallets):
     try:
         chain = rpc.getblockchaininfo()["chain"]
     except RuntimeError as error:
@@ -656,20 +761,20 @@ def run_wizard(rpc, expected_chain, created_wallets):
           "3. Resume with a shared descriptor")
     action = ask_number("Action [1–3]: ", 1, 3)
     if action == 1:
-        assemble_setup(rpc, chain, created_wallets)
+        assemble_setup(rpc, chain, hwi_command, created_wallets)
     elif action == 2:
-        obtain_shared_key(rpc, chain, created_wallets)
+        obtain_shared_key(rpc, chain, hwi_command, created_wallets)
     else:
-        resume_shared_setup(rpc, created_wallets)
+        resume_shared_setup(rpc, chain, hwi_command, created_wallets)
 
 
-def assemble_setup(rpc, chain, created_wallets):
+def assemble_setup(rpc, chain, hwi_command, created_wallets):
     name, existing = choose_wallet(rpc)
     holds_key = choose_wallet_type(rpc, name, existing)
     state = setup(name)
-    address_type, use_musig = choose_address_type()
+    address_type, use_musig = choose_address_type(chain)
     local, total = collect_cosigners(
-        rpc, state, holds_key, chain, existing=existing, maximum=None if use_musig else MAX_KEYS[address_type],
+        rpc, state, holds_key, chain, hwi_command, existing=existing, maximum=None if use_musig else MAX_KEYS[address_type],
     )
     if total == 0:
         print("Setup cancelled.")
@@ -680,7 +785,9 @@ def assemble_setup(rpc, chain, created_wallets):
             raise ValueError("Every MuSig2 participant must have a distinct key.")
     threshold, key_path_only = choose_threshold(address_type, use_musig, total)
 
+    external_signer = any(cosigner.get("external_signer", False) for cosigner in state["cosigners"])
     destination = rpc.wallet(name) if existing else None
+    destination_name = name
     derivation = local[1] if local is not None else None
     source_name = local[2] if local is not None else None
     source = rpc.wallet(source_name) if source_name is not None else destination
@@ -690,13 +797,20 @@ def assemble_setup(rpc, chain, created_wallets):
     if holds_key:
         if source_name is not None:
             source_master = copy_source_master(source)
+        elif existing and external_signer and not source.getwalletinfo()["blank"]:
+            print("1. Import into the selected wallet\n2. Copy into a fresh wallet using only the derived private key")
+            if ask_number("Import destination [1–2]: ", 1, 2) == 2:
+                destination_name = new_wallet_name(rpc)
+                destination = None
+                source_master = copy_source_master(source)
+
         if source is None:
             # Core needs a wallet to generate and retain the new master key.
             if not confirm(f"Create wallet {name!r} now to generate its signing key?"):
                 print("Setup cancelled.")
                 return
             destination, passphrase = create_setup_wallet(
-                rpc, name, created_wallets, holds_key=True,
+                rpc, name, created_wallets, holds_key=True, external_signer=external_signer,
             )
             source = destination
         elif source.getwalletinfo().get("unlocked_until") == 0:
@@ -714,8 +828,8 @@ def assemble_setup(rpc, chain, created_wallets):
 
     assemble(rpc, state, threshold, address_type, use_musig=use_musig, key_path_only=key_path_only)
     viewed = review_and_import(
-        rpc, state, name, destination, created_wallets, source=source if holds_key else None,
-        source_master=source_master, own_key=own_key, passphrase=passphrase,
+        rpc, state, destination_name, destination, created_wallets, source=source if holds_key else None,
+        source_master=source_master, own_key=own_key, passphrase=passphrase, external_signer=external_signer,
     )
 
     try:
@@ -739,44 +853,66 @@ def read_shared_descriptor(rpc):
     return descriptor
 
 
-def obtain_shared_key(rpc, chain, created_wallets):
+def obtain_shared_key(rpc, chain, hwi_command, created_wallets):
     wallets = loaded_signing_wallets(rpc)
-    print("1. Create a new signing wallet")
+    choices = [("new", "Create a new signing wallet")]
     if wallets:
-        print("2. Obtain key from existing (loaded) wallet")
-    create_new = not wallets or ask_number("Key source [1–2]: ", 1, 2) == 1
+        choices.append(("wallet", "Obtain key from existing (loaded) wallet"))
+    choices.append(("hardware", "Read the xpub from a connected hardware wallet"))
+    for number, (_, label) in enumerate(choices, 1):
+        print(f"{number}. {label}")
+    choice = ask_number(f"Key source [1–{len(choices)}]: ", 1, len(choices))
+    source_type, _ = choices[choice - 1]
+    external_signer = source_type == "hardware"
+    wallet = None
     master = None
     passphrase = None
-    if create_new:
-        name = new_wallet_name(rpc)
-        derivation = prompt_derivation(chain)
-        if not confirm(f"Create wallet {name!r} now to generate its signing key?"):
-            print("Setup cancelled.")
-            return
-        wallet, passphrase = create_setup_wallet(rpc, name, created_wallets, holds_key=True)
+    if external_signer:
+        own_key, derivation, device = read_hardware_key(chain, hwi_command)
+        own_key = validate_key(rpc, own_key, derivation=derivation)
+        check_external_xpub(own_key)
     else:
-        name = choose_source_wallet(wallets)
-        wallet = rpc.wallet(name)
-        derivation = prompt_derivation(chain, wallet)
-        if wallet.listdescriptors()["descriptors"]:
-            master = copy_source_master(wallet)
-        if wallet.getwalletinfo().get("unlocked_until") == 0:
-            passphrase = ask("Signing wallet passphrase: ", secret=True)
-    with unlocked_wallet(wallet, passphrase):
-        own_key = generate_key(wallet, master_xpub=master, derivation=derivation)
+        if source_type == "new":
+            name = new_wallet_name(rpc)
+            derivation = prompt_derivation(chain)
+            if not confirm(f"Create wallet {name!r} now to generate its signing key?"):
+                print("Setup cancelled.")
+                return
+            wallet, passphrase = create_setup_wallet(rpc, name, created_wallets, holds_key=True, external_signer=False)
+        else:
+            name = choose_source_wallet(wallets)
+            wallet = rpc.wallet(name)
+            derivation = prompt_derivation(chain, wallet)
+            if wallet.listdescriptors()["descriptors"]:
+                master = copy_source_master(wallet)
+            if wallet.getwalletinfo().get("unlocked_until") == 0:
+                passphrase = ask("Signing wallet passphrase: ", secret=True)
+        with unlocked_wallet(wallet, passphrase):
+            own_key = generate_key(wallet, master_xpub=master, derivation=derivation)
 
     print(f"Give this public key expression to your multisig coordinator or counterparty:\n{own_key}")
     print("1. Wait for the shared descriptor\n2. Exit and resume later")
     if ask_number("Next step [1–2]: ", 1, 2) == 2:
         print("When you have the descriptor, rerun the wizard and choose 'Resume with a shared descriptor'.")
-        print(f"Make sure wallet {name!r} is loaded, then select it.")
+        if wallet is not None:
+            print(f"Make sure wallet {name!r} is loaded, then select it.")
+        else:
+            print("Use the same hardware wallet and derivation path when you resume.")
         return
 
+    descriptor = read_shared_descriptor(rpc)
+    destination = wallet
+    if external_signer:
+        print("Choose a watch-only wallet to hold the descriptor for your hardware signer.")
+        name, existing = choose_wallet(rpc, watch_only=True)
+        destination = rpc.wallet(name) if existing else None
     state = setup(name)
-    state["descriptor"] = read_shared_descriptor(rpc)
+    state["descriptor"] = descriptor
+    if external_signer:
+        state["cosigners"].append({"key": own_key, "name": device})
     review_and_import(
-        rpc, state, name, wallet, created_wallets, source=wallet, source_master=master,
-        own_key=own_key, passphrase=passphrase,
+        rpc, state, name, destination, created_wallets, source=wallet, source_master=master,
+        own_key=own_key, passphrase=passphrase, external_signer=external_signer,
     )
 
 
@@ -814,8 +950,8 @@ def match_shared_wallet_key(wallet, descriptor):
     return matches[choice - 1]
 
 
-def resume_shared_setup(rpc, created_wallets):
-    print("Select the signing wallet that supplied your key or choose a watch-only wallet. "
+def resume_shared_setup(rpc, chain, hwi_command, created_wallets):
+    print("Select the wallet that supplied your key, or use a watch-only wallet for an external signer. "
           "A new wallet created here will be watch-only.")
     name, existing = choose_wallet(rpc)
     destination = rpc.wallet(name) if existing else None
@@ -826,21 +962,29 @@ def resume_shared_setup(rpc, created_wallets):
     master = None
     own_key = None
     passphrase = None
+    external_signer = False
     if destination is not None and destination.getwalletinfo()["private_keys_enabled"]:
         source = destination
         if source.getwalletinfo().get("unlocked_until") == 0:
             passphrase = ask("Signing wallet passphrase: ", secret=True)
         with unlocked_wallet(source, passphrase):
             master, own_key = match_shared_wallet_key(source, state["descriptor"])
+    else:
+        external_signer = confirm("Use a connected hardware wallet for this descriptor?")
+        if external_signer:
+            own_key, derivation, device = read_hardware_key(chain, hwi_command)
+            own_key = validate_key(rpc, own_key, derivation=derivation)
+            check_external_xpub(own_key)
+            state["cosigners"].append({"key": own_key, "name": device})
 
     review_and_import(
         rpc, state, name, destination, created_wallets, source=source, source_master=master,
-        own_key=own_key, passphrase=passphrase,
+        own_key=own_key, passphrase=passphrase, external_signer=external_signer,
     )
 
 
 def review_and_import(rpc, state, destination_name, destination, created_wallets, *,
-                      source=None, source_master=None, own_key=None, passphrase=None):
+                      source=None, source_master=None, own_key=None, passphrase=None, external_signer=False):
     summary = verify(rpc, state, owned_keys={own_key} if own_key is not None else set())
     if own_key is not None and not summary["holds_your_key"]:
         raise ValueError("This descriptor does not include the public key you obtained.")
@@ -861,6 +1005,12 @@ def review_and_import(rpc, state, destination_name, destination, created_wallets
         own = " (your signing key)" if cosigner["yours"] else ""
         print(f"  {label}{cosigner['fingerprint']}{own}")
     print(f"\nFirst receive address: {summary['first_address']}")
+    print("For supported hardware-wallet policies, use the walletdisplayaddress RPC or the "
+          "Bitcoin Core GUI's Verify button in the receive address dialog.")
+    if summary["type"] == "bech32m":
+        # The multisig address display and policy registration work is tracked in #35645.
+        feature = "Taproot MuSig2" if summary["key_path"] == KEY_PATH_MUSIG else "Taproot script-path multisig"
+        print(f"Warning: Bitcoin Core and HWI do not yet support on-device address verification for {feature}.")
 
     if destination is None and source is not None:
         _, path, _ = split_key_expression(own_key)
@@ -870,6 +1020,15 @@ def review_and_import(rpc, state, destination_name, destination, created_wallets
         prefixes = ("wsh(", "wpkh(") if summary["type"] == "bech32" else ("tr(", "rawtr(")
         if any(desc["active"] and desc["desc"].startswith(prefixes) for desc in destination.listdescriptors()["descriptors"]):
             print(f"\nImporting will set the active {address_type} descriptors for new receive and change addresses.")
+    signer_enabled = destination is not None and destination.getwalletinfo()["external_signer"]
+    enable_signer = destination is not None and external_signer and not signer_enabled
+    if enable_signer:
+        print("Importing will also enable external signing for this wallet.")
+    if (external_signer or signer_enabled) and summary["key_path"] == KEY_PATH_MUSIG:
+        # External MuSig2 signing is being developed in Sjors/bitcoin#91
+        # and bitcoin-core/HWI#794.
+        print("\nWarning: Bitcoin Core and HWI cannot yet spend through the MuSig2 key path with external signers.")
+
     viewed = confirm("View the public descriptor?", default=True)
     if viewed:
         print(state["descriptor"])
@@ -881,7 +1040,7 @@ def review_and_import(rpc, state, destination_name, destination, created_wallets
             )
         if destination is None:
             destination, destination_passphrase = create_setup_wallet(
-                rpc, destination_name, created_wallets, holds_key=source is not None,
+                rpc, destination_name, created_wallets, holds_key=source is not None, external_signer=external_signer,
             )
         else:
             destination_passphrase = passphrase if source is destination else None
@@ -891,7 +1050,15 @@ def review_and_import(rpc, state, destination_name, destination, created_wallets
             if warning.startswith("Not all private keys provided."):
                 print("The following warning is expected because the other signers keep their private keys.")
             print(redact_private_keys(warning))
+        if enable_signer:
+            try:
+                destination.setwalletflag("external_signer", True)
+            except RuntimeError as error:
+                raise RuntimeError(f"The descriptor was imported, but enabling external signing failed. {error}") from error
         print(f"Imported the descriptor into wallet {destination_name!r}.")
+        if external_signer or signer_enabled:
+            print("Before receiving funds, verify receive addresses on your hardware wallet "
+                  "using software that supports this policy.")
     else:
         print("Import skipped.")
         report_created_wallets(created_wallets)
@@ -905,6 +1072,7 @@ def redact_private_keys(message):
 def main():
     parser = argparse.ArgumentParser(description="Interactively assemble, verify, and import a multisig wallet descriptor.")
     parser.add_argument("--bitcoin-cli", default="bitcoin-cli", help="path to bitcoin-cli (default: bitcoin-cli on PATH)")
+    parser.add_argument("--hwi", default="hwi", type=shlex.split, help="HWI command for reading a connected wallet (default: hwi on PATH)")
     parser.add_argument("--chain", choices=("main", "test", "testnet4", "signet", "regtest"), help="Bitcoin Core network")
     parser.add_argument("--datadir", help="Bitcoin Core data directory")
     parser.add_argument("--conf", help="Bitcoin Core configuration file")
@@ -920,7 +1088,7 @@ def main():
 
     created_wallets = []
     try:
-        run_wizard(BitcoinCLI(command), args.chain, created_wallets)
+        run_wizard(BitcoinCLI(command), args.chain, args.hwi, created_wallets)
     except (EOFError, KeyboardInterrupt):
         print("\nSetup cancelled.", file=sys.stderr)
         report_created_wallets(created_wallets, file=sys.stderr)

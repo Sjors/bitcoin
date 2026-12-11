@@ -6,11 +6,13 @@
 
 import importlib
 import os
+from pathlib import Path
+import shlex
 import subprocess
 import sys
 
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.descriptors import descsum_create
+from test_framework.descriptors import descsum_create, split_key_expression
 from test_framework.util import (
     assert_equal,
     assert_not_equal,
@@ -52,6 +54,8 @@ class MultisigWizardTest(BitcoinTestFramework):
             self.test_cli_wallet_source()
             self.test_cli_creation_cancellation()
             self.test_cli_sharing()
+            if self.is_external_signer_compiled():
+                self.test_external_musig_cli()
 
     def test_create_participant(self):
         self.log.info("Creating blank participant wallet with private keys")
@@ -353,14 +357,14 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert_equal(cancelled.strip(), "Setup cancelled.")
         invalid = self.run_cli(["3", "0", name, "invalid"], expected_returncode=1)
         assert_equal(invalid.strip(), "Error: Paste the full descriptor including its checksum.")
-        skipped = self.run_cli(["3", "0", "Bob", unloaded, name, descriptor, "n", "n"])
+        skipped = self.run_cli(["3", "0", "Bob", unloaded, name, descriptor, "n", "n", "n"])
         assert "0. Create a new wallet\n\nUse an existing wallet:\n" in skipped
         assert_equal(skipped.count("Enter an unused name for the new wallet."), 2)
         assert "Import skipped." in skipped
         assert "resume" not in skipped
         assert_equal(self.node.listwalletdir(), before)
 
-        output = self.run_cli(["3", "0", name, descriptor, "n", "y"])
+        output = self.run_cli(["3", "0", name, descriptor, "n", "n", "y"])
         assert f"First receive address: {first_address}" in output, output
         assert "\n\nAction [1–3]: " in output
         assert descriptor not in output
@@ -369,7 +373,7 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert_equal(watcher.getnewaddress(address_type="bech32"), first_address)
 
         existing_choice = str(sorted(self.node.listwallets()).index(name) + 1)
-        output = self.run_cli(["3", existing_choice, descriptor, "y", "y"])
+        output = self.run_cli(["3", existing_choice, descriptor, "n", "y", "y"])
         assert f"{name!r} (2 descriptors, watch-only)" in output, output
         assert descriptor in output
         assert f"Imported the descriptor into wallet {name!r}" in output, output
@@ -392,7 +396,7 @@ class MultisigWizardTest(BitcoinTestFramework):
         new_inputs = [
             "1", "0", name, "1", "2", "n",
             "2", source_choice, "m/87'/1'/4'",
-            "1", f"{pasted['origin']}{pasted['xpub']}",
+            "2", f"{pasted['origin']}{pasted['xpub']}", "n",
             "n", "1", "source secret",
         ]
         before = self.node.listwalletdir()
@@ -406,13 +410,14 @@ class MultisigWizardTest(BitcoinTestFramework):
 
         output = self.run_cli([*new_inputs, "y", "y", "", "n"])
         assert "1. Use the newly created wallet's key\n2. Obtain key from existing (loaded) wallet\n" in output
-        assert "3. Paste an xpub" in output
+        assert "3. Read the xpub from a connected hardware wallet\n4. Paste an xpub" in output
         assert "Derivation paths in this wallet's descriptors:" in output
         assert output.count("m/84'/1'/0'") == 1
         assert output.count("m/86'/1'/0'") == 1
         assert "Cosigner name" not in output
         assert "Taproot spending requires the multisig script path." in output
         assert "\n\nFirst receive address:" in output
+        assert "walletdisplayaddress RPC" in output
         assert "the following warning is expected" in output.lower()
         assert "Not all private keys provided." in output
         assert "Range not given" not in output
@@ -433,7 +438,7 @@ class MultisigWizardTest(BitcoinTestFramework):
     def test_cli_creation_cancellation(self):
         self.log.info("Report a new wallet only after creating its signing key")
         name = "Cancelled after key generation"
-        new_key_inputs = ["1", "0", name, "1", "1", "1", "", "1", self.keys[0], "n", "1"]
+        new_key_inputs = ["1", "0", name, "1", "1", "1", "", "2", self.keys[0], "n", "n", "1"]
         skipped = self.run_cli([*new_key_inputs, "n"])
         assert "resume" not in skipped
         assert name not in self.node.listwallets()
@@ -455,7 +460,7 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert "/87h/1h/5h]" in key
 
         name = "Pasted Keys"
-        assemble_inputs = ["1", "0", name, "2", "1", "1", self.keys[0], "1", key, "n", "1"]
+        assemble_inputs = ["1", "0", name, "2", "1", "2", self.keys[0], "n", "2", key, "n", "n", "1"]
         output = self.run_cli([*assemble_inputs, "n", "n", "y"])
         assert "1-of-2 Native SegWit" in output
         assert name not in self.node.listwallets()
@@ -504,6 +509,182 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert key in joined
         assert f"Imported the descriptor into wallet {name!r}." in joined
         assert_equal(wallet.getnewaddress(address_type="bech32"), wallet.deriveaddresses(descriptor, 0)[0][0])
+
+    def test_external_musig_cli(self):
+        self.log.info("Set up key-path-only MuSig2 with both manual and connected external keys")
+        external = self.node.get_wallet_rpc(self.wizard.create_wallet(self.node, "External key source"))
+        manual_key = self.wizard.generate_key(external)
+        manual_fingerprint, _, manual_xpub = split_key_expression(manual_key)
+        manual_output = self.run_cli([
+            "1", "0", "Manual MuSig", "1", "2", "y",
+            "1", "",
+            "2", manual_xpub, "", manual_fingerprint, "y",
+            "n", "n", "y", "", "n", "y", "y",
+        ])
+        assert_equal(manual_output.count("Derivation path [m/87'/1'/0']"), 2)
+        assert "MuSig2 is N-of-N." in manual_output
+        assert "external MuSig2 signers requires additional wallet software" in manual_output
+        assert "Try the full workflow on a test network" not in manual_output
+        assert "Signer 1 of N\nIf this is a cosigner" in manual_output
+        assert "Total number of signing keys" not in manual_output
+        assert "Number of signatures required" not in manual_output
+        assert manual_output.index("Signer 2 of N") < manual_output.index("Add another signer?") < manual_output.index("Add a script-path fallback?")
+        assert "External key source [" not in manual_output
+        assert "cannot yet spend through the MuSig2 key path with external signers" in manual_output
+        assert manual_output.index("verify receive addresses on your hardware wallet") > manual_output.index("Imported the descriptor")
+        assert manual_output.index("\ntr(musig(") > manual_output.index("Share the public descriptor with your cosigners?")
+
+        custom_path = "m/86h/1h/9h"
+        device_key = self.wizard.generate_key(external, derivation=custom_path)
+        fingerprint, _, xpub = split_key_expression(device_key)
+        mock_hwi = Path(self.options.tmpdir) / "wizard-hwi.py"
+        mock_hwi.write_text(f"""import json
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+connect_later = args[:1] == ["--connect-later"]
+if connect_later:
+    args.pop(0)
+if args == ["--chain", "regtest", "enumerate"]:
+    devices = [
+        {{"model": "Ledger Nano X", "type": "ledger", "path": "hid:wallet A", "fingerprint": {manual_fingerprint!r}}},
+        {{"model": "Trezor Safe 3", "type": "trezor", "path": "hid:wallet B", "fingerprint": {fingerprint!r}}},
+        {{"model": "Locked wallet", "error": "Device needs a PIN"}},
+    ]
+    if connect_later:
+        connected = Path(__file__).with_suffix(".connected")
+        devices = devices[1:2] if connected.exists() else []
+        connected.touch()
+    print(json.dumps(devices))
+elif args == ["--device-type", "ledger", "--device-path", "hid:wallet A", "--chain", "regtest", "getxpub", "m/87h/1h/0h"]:
+    print(json.dumps({{"xpub": {manual_xpub!r}}}))
+elif args == ["--device-type", "trezor", "--device-path", "hid:wallet B", "--chain", "regtest", "getxpub", {custom_path!r}]:
+    print(json.dumps({{"xpub": {xpub!r}}}))
+else:
+    raise SystemExit("Unexpected HWI arguments")
+""", encoding="utf-8")
+        signer_args = ("--hwi", shlex.join([sys.executable, str(mock_hwi)]))
+        delayed_signer_args = ("--hwi", shlex.join([sys.executable, str(mock_hwi), "--connect-later"]))
+        obtained = self.run_cli(["2", "3", "", "R", "1", custom_path, "2"], *delayed_signer_args)
+        assert device_key in obtained
+        assert_equal(obtained.count("Connect and unlock your hardware wallets"), 1)
+        assert_equal(obtained.count(f"1. Trezor Safe 3 ({fingerprint})"), 2)
+        assert obtained.index("Hardware wallet [1–1 or R to refresh]") < obtained.index("Derivation path")
+        assert "Paste an xpub" not in obtained
+        assert "Use the same hardware wallet and derivation path when you resume." in obtained
+        assert "is loaded" not in obtained
+        name = "Resume with Hardware"
+        descriptor = descsum_create(self.wizard.build_descriptor(
+            [self.keys[0], device_key], 2, "bech32m", key_path_only=True,
+        ))
+        resumed = self.run_cli(["3", "0", name, descriptor, "y", "2", custom_path, "n", "y"], *signer_args)
+        assert f"Imported the descriptor into wallet {name!r}." in resumed
+        assert "cannot yet spend through the MuSig2 key path with external signers" in resumed
+        hardware_wallet = self.node.get_wallet_rpc(name)
+        assert hardware_wallet.getwalletinfo()["external_signer"]
+        assert not hardware_wallet.getwalletinfo()["private_keys_enabled"]
+        assert_equal(hardware_wallet.getnewaddress(address_type="bech32m"),
+                     hardware_wallet.deriveaddresses(descriptor, 0)[0][0])
+        choice = str(sorted(self.node.listwallets()).index(name) + 1)
+        rejected = self.run_cli(
+            ["3", choice, descriptor, "y", "1", ""], *signer_args, expected_returncode=1,
+        )
+        assert "This descriptor does not include the public key you obtained." in rejected
+
+        name = self.node.createwallet("Connected MuSig")["name"]
+        wallet = self.node.get_wallet_rpc(name)
+        original_descriptors = {desc["desc"] for desc in wallet.listdescriptors()["descriptors"]}
+        existing_choice = str(sorted(self.node.listwallets()).index(name) + 1)
+        device_output = self.run_cli([
+            "1", existing_choice, "2", "y",
+            "3", "2", "m/86'/1'/9'",
+            "3", "1", "",
+            "y", "1", "",
+            "y", "2", self.keys[0], "n",
+            "n", "y", "2",
+            "1", "y", "y", "n",
+        ], "--hwi", shlex.join([sys.executable, str(mock_hwi)]))
+        assert f"{name!r} ({len(original_descriptors)} descriptors, private keys enabled)" in device_output
+        assert "Importing will set the active Taproot descriptors" in device_output
+        assert "Importing will also enable external signing" in device_output
+        assert_equal(device_output.count("Hardware wallet [1–2 or R to refresh]"), 2)
+        assert "Connect and unlock your hardware wallets" not in device_output
+        assert_equal(device_output.count("Add another signer?"), 3)
+        overview = device_output[device_output.index("4-of-4 Taproot MuSig2"):]
+        assert f"  Ledger Nano X {manual_fingerprint}" in overview
+        assert f"  Trezor Safe 3 {fingerprint}" in overview
+        assert f"1. Ledger Nano X ({manual_fingerprint})" in device_output
+        assert f"2. Trezor Safe 3 ({fingerprint})" in device_output
+
+        assert "Script-path fallback requires 2 of 4 signatures." in device_output
+        for name, output, cosigner_keys, own_index, prior in (
+            ("Manual MuSig", manual_output, [manual_key], 0, set()),
+            ("Connected MuSig", device_output, [device_key, manual_key, self.keys[0]], 2, original_descriptors),
+        ):
+            wallet = self.node.get_wallet_rpc(name)
+            info = wallet.getwalletinfo()
+            assert_equal(info["blank"], not prior)
+            assert info["external_signer"] and info["private_keys_enabled"]
+            descriptors = wallet.listdescriptors()["descriptors"]
+            assert_equal(len(descriptors), len(prior) + 3)
+            assert prior.issubset({desc["desc"] for desc in descriptors})
+            assert_equal(sum(desc["desc"].startswith("unused(") and not desc["active"] for desc in descriptors), 1)
+            assert_equal(sum(desc["desc"].startswith("tr(musig(") and desc["active"] for desc in descriptors), 2)
+            descriptor = next(line for line in output.splitlines() if line.startswith("tr(musig("))
+            policy = self.wizard.analyze_descriptor(wallet, descriptor)
+            assert_equal(policy["threshold"], 2)
+            assert_equal(policy["keys"][:own_index] + policy["keys"][own_index + 1:], cosigner_keys)
+            receive, change = wallet.deriveaddresses(descriptor, 0)
+            assert_equal(wallet.getnewaddress(address_type="bech32m"), receive[0])
+            assert_equal(wallet.getrawchangeaddress(address_type="bech32m"), change[0])
+
+        self.log.info("Copy only the derived signing key from an existing wallet")
+        source_name = self.node.createwallet("MuSig source", passphrase="source secret")["name"]
+        source_wallet = self.node.get_wallet_rpc(source_name)
+        source_descriptors = source_wallet.listdescriptors()["descriptors"]
+        source_keys = source_wallet.gethdkeys()
+        with WalletUnlock(source_wallet, "source secret"):
+            expected = source_wallet.derivehdkey("m/87h/1h/0h", private=True)
+        existing_choice = str(sorted(self.node.listwallets()).index(source_name) + 1)
+        copy_name = "MuSig copy"
+        setup_inputs = [
+            "1", existing_choice, "2", "y",
+            "1", "",
+            "2", manual_key, "y",
+            "n", "n",
+            "2", copy_name, "source secret",
+        ]
+        self.run_cli([*setup_inputs, "n", "n", "n"])
+        assert copy_name not in self.node.listwallets()
+
+        output = self.run_cli([*setup_inputs, "y", "y", "copy secret", "copy secret", "n"])
+        assert f"Imported the descriptor into wallet {copy_name!r}" in output
+        assert "\n\nThe fresh wallet" in output
+        assert "\n\nWarning: Bitcoin Core and HWI cannot yet spend" in output
+        assert output.index("on-device address verification") < output.index("will contain only") < output.index("cannot yet spend")
+        assert "tprv" not in output
+        assert_equal(source_wallet.listdescriptors()["descriptors"], source_descriptors)
+        assert_equal(source_wallet.gethdkeys(), source_keys)
+        assert_equal(source_wallet.getwalletinfo()["external_signer"], False)
+        assert_equal(source_wallet.getwalletinfo()["unlocked_until"], 0)
+
+        copied = self.node.get_wallet_rpc(copy_name)
+        info = copied.getwalletinfo()
+        assert info["blank"] and info["external_signer"] and info["private_keys_enabled"]
+        assert_equal(info["unlocked_until"], 0)
+        descriptors = copied.listdescriptors()["descriptors"]
+        assert_equal(len(descriptors), 2)
+        assert all(desc["active"] and desc["desc"].startswith("tr(musig(") for desc in descriptors)
+        # gethdkeys does not enumerate the participants of a musig() expression.
+        with WalletUnlock(copied, "copy secret"):
+            private_descriptors = copied.listdescriptors(private=True)["descriptors"]
+        assert all(desc["desc"].count("tprv") == 1 and expected["xprv"] in desc["desc"]
+                   for desc in private_descriptors)
+        descriptor = next(line for line in output.splitlines() if line.startswith("tr(musig("))
+        receive, change = copied.deriveaddresses(descriptor, 0)
+        assert_equal(copied.getnewaddress(address_type="bech32m"), receive[0])
+        assert_equal(copied.getrawchangeaddress("bech32m"), change[0])
 
     def test_import_second_multisig(self):
         """A wallet that already holds a multisig can join another one."""
