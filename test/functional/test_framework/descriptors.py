@@ -62,3 +62,39 @@ def drop_origins(s):
     if '#' in s:
         desc = desc[:desc.index('#')]
     return descsum_create(desc)
+
+
+def descriptor_args(expression, name):
+    """Return the arguments of name(...) in a validated expression, or None for a different function."""
+    expression = expression.split("#", 1)[0]
+    prefix = f"{name}("
+    if not expression.startswith(prefix) or not expression.endswith(")"):
+        return None
+
+    arguments = expression[len(prefix):-1]
+    result = []
+    depth = 0
+    start = 0
+    for i, char in enumerate(arguments):
+        if char in "({[<":
+            depth += 1
+        elif char in ")}]>":
+            depth -= 1
+        elif char == "," and depth == 0:
+            result.append(arguments[start:i])
+            start = i + 1
+    result.append(arguments[start:])
+    return result
+
+
+def split_key_expression(expression):
+    """Split a validated key expression into fingerprint, origin path, and key with its suffix.
+
+    The fingerprint is None when there is no origin. The origin path omits the
+    leading slash and is empty when there is no path.
+    """
+    if not expression.startswith("["):
+        return None, "", expression
+    origin, key = expression[1:].split("]", 1)
+    fingerprint, _, path = origin.partition("/")
+    return fingerprint, path, key

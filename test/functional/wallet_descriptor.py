@@ -9,10 +9,12 @@ try:
 except ImportError:
     pass
 
-import re
-
 from test_framework.blocktools import COINBASE_MATURITY
-from test_framework.descriptors import descsum_create
+from test_framework.descriptors import (
+    descsum_create,
+    descriptor_args,
+    split_key_expression,
+)
 from test_framework.extendedkey import ExtendedPrivateKey
 from test_framework.messages import ser_string
 from test_framework.test_framework import BitcoinTestFramework
@@ -40,25 +42,15 @@ class WalletDescriptorTest(BitcoinTestFramework):
         wallet = self.nodes[0].get_wallet_rpc("parent_descs")
         default_wallet = self.nodes[0].get_wallet_rpc(self.default_wallet_name)
 
-        addr = wallet.getnewaddress()
+        addr = wallet.getnewaddress(address_type="bech32")
         parent_desc = wallet.getaddressinfo(addr)["parent_desc"]
 
-        # Verify that the parent descriptor is normalized
-        # First remove the checksum
-        desc_verify = parent_desc.split("#")[0]
-        # Next extract the xpub
-        desc_verify = re.sub(r"tpub\w+?(?=/)", "", desc_verify)
-        # Extract origin info
-        origin_match = re.search(r'\[([\da-fh/]+)\]', desc_verify)
-        origin_part = origin_match.group(1) if origin_match else ""
-        # Split on "]" for everything after the origin info
-        after_origin = desc_verify.split("]", maxsplit=1)[-1]
-        # Look for the hardened markers “h” inside each piece
-        # We don't need to check for aspostrophe as normalization will not output aspostrophe
-        found_hardened_in_origin = "h" in origin_part
-        found_hardened_after_origin = "h" in after_origin
-        assert_equal(found_hardened_in_origin, True)
-        assert_equal(found_hardened_after_origin, False)
+        # Hardened markers belong in the origin path, before the xpub.
+        (key_expression,) = descriptor_args(parent_desc, "wpkh")
+        _, origin_path, key_and_suffix = split_key_expression(key_expression)
+        _, _, derivation_path = key_and_suffix.partition("/")
+        assert "h" in origin_path
+        assert "h" not in derivation_path
 
         # Send some coins so we can check listunspent, listtransactions, listunspent, and gettransaction
         since_block = self.nodes[0].getbestblockhash()
