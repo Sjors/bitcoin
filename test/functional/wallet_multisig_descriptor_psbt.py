@@ -7,13 +7,15 @@
 This is meant to be documentation as much as functional tests, so it is kept as simple and readable as possible.
 """
 
+import importlib
+import os
+import sys
+
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_approx,
     assert_equal,
 )
-
-from test_framework.descriptors import descsum_create
 
 
 class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
@@ -24,16 +26,6 @@ class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
-
-    @staticmethod
-    def _get_xpub(wallet):
-        """Derive an xpub at m/44h/1h/0h using `derivehdkey`. This derivation matches the `pkh` descriptor since it's least likely to be accidentally reused (legacy addresses)."""
-        # Ideally we would use m/87h/1h/0h but the wallet currently can't sign
-        # for a derivation path that's not used in one of its descriptors.
-        hdkey_info = wallet.derivehdkey("m/44h/1h/0h")
-        # Keep all key origin information (master key fingerprint and all derivation steps) for proper support of hardware devices
-        # See section 'Key origin identification' in 'doc/descriptors.md' for more details...
-        return f"{hdkey_info['origin']}{hdkey_info['xpub']}/<0;1>/*"
 
     @staticmethod
     def _check_psbt(psbt, to, value, multisig):
@@ -47,22 +39,29 @@ class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
                 amount += psbt_out["amount"]
         assert_approx(amount, float(value), vspan=0.001)
 
-    def participants_create_multisigs(self, xpubs):
-        """The multisig is created by importing the following descriptors. The resulting wallet is watch-only and every participant can do this."""
+    def setup_participants(self, wizard):
+        """Exchange BIP 87 keys and import the shared descriptor into each participant's wallets."""
+        setup = wizard.setup(self.name)
+        signers = []
         for i in range(self.N):
-            self.node.createwallet(wallet_name=f"{self.name}_{i}", blank=True, disable_private_keys=True)
-            multisig = self.node.get_wallet_rpc(f"{self.name}_{i}")
-            desc = descsum_create(f"wsh(sortedmulti({self.M},{','.join(xpubs)}))")
-            self.log.debug(desc)
-            result = multisig.importdescriptors([
-                {
-                    "desc": desc,
-                    "active": True,
-                    "timestamp": "now",
-                },
-            ])
-            assert all(r["success"] for r in result)
-            yield multisig
+            name = wizard.create_wallet(self.node, f"participant_{i}")
+            signer = self.node.get_wallet_rpc(name)
+            wizard.add_cosigner(self.node, setup, name, wizard.generate_key(signer))
+            signers.append(signer)
+        wizard.assemble(self.node, setup, threshold=self.M)
+
+        multisigs = []
+        for i, signer in enumerate(signers):
+            # Import the descriptor so this wallet can sign with its BIP 87 key.
+            assert wizard.verify(signer, setup)["holds_your_key"]
+            wizard.import_descriptor(signer, setup)
+
+            # Each signer also has a watch-only copy to create and check PSBTs.
+            name = wizard.create_wallet(self.node, f"{self.name}_{i}", holds_key=False)
+            multisig = self.node.get_wallet_rpc(name)
+            wizard.import_descriptor(multisig, setup)
+            multisigs.append(multisig)
+        return signers, multisigs
 
     def run_test(self):
         self.M = 2
@@ -71,54 +70,47 @@ class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
         self.name = f"{self.M}_of_{self.N}_multisig"
         self.log.info(f"Testing {self.name}...")
 
-        participants = {
-            # Every participant generates an xpub. The most straightforward way is to create a new descriptor wallet.
-            # This wallet will be the participant's `signer` for the resulting multisig. Avoid reusing this wallet for any other purpose (for privacy reasons).
-            "signers": [self.node.get_wallet_rpc(self.node.createwallet(wallet_name=f"participant_{i}")["name"]) for i in range(self.N)],
-            # After participants generate and exchange their xpubs they will each create their own watch-only multisig.
-            # Note: these multisigs are all the same, this just highlights that each participant can independently verify everything on their own node.
-            "multisigs": []
-        }
+        contrib_dir = os.path.join(self.config["environment"]["SRCDIR"], "contrib")
+        sys.path.insert(0, contrib_dir)
+        wizard = importlib.import_module("multisig-setup")
 
-        self.log.info("Generate and exchange xpubs...")
-        xpubs = [self._get_xpub(signer) for signer in participants["signers"]]
-
-        self.log.info("Every participant imports the following descriptors to create the watch-only multisig...")
-        participants["multisigs"] = list(self.participants_create_multisigs(xpubs))
+        self.log.info("Set up the signing and watch-only wallets with the multisig wizard...")
+        signers, multisigs = self.setup_participants(wizard)
 
         self.log.info("Check that every participant's multisig generates the same addresses...")
         for _ in range(10):  # we check that the first 10 generated addresses are the same for all participant's multisigs
-            receive_addresses = [multisig.getnewaddress() for multisig in participants["multisigs"]]
+            receive_addresses = [multisig.getnewaddress() for multisig in multisigs]
             for address in receive_addresses:
                 assert_equal(address, receive_addresses[0])
-            change_addresses = [multisig.getrawchangeaddress() for multisig in participants["multisigs"]]
+            change_addresses = [multisig.getrawchangeaddress() for multisig in multisigs]
             for address in change_addresses:
                 assert_equal(address, change_addresses[0])
 
         self.log.info("Get a mature utxo to send to the multisig...")
-        coordinator_wallet = participants["signers"][0]
+        coordinator_wallet = self.node.get_wallet_rpc(self.default_wallet_name)
         self.generatetoaddress(self.node, 101, coordinator_wallet.getnewaddress())
 
         deposit_amount = 6.15
-        multisig_receiving_address = participants["multisigs"][0].getnewaddress()
+        multisig_receiving_address = multisigs[0].getnewaddress()
         self.log.info("Send funds to the resulting multisig receiving address...")
         coordinator_wallet.sendtoaddress(multisig_receiving_address, deposit_amount)
         self.generate(self.node, 1)
-        for participant in participants["multisigs"]:
+        for participant in multisigs:
             assert_approx(participant.getbalance(), deposit_amount, vspan=0.001)
 
         self.log.info("Send a transaction from the multisig!")
-        to = participants["signers"][self.N - 1].getnewaddress()
+        recipient_wallet = self.node.get_wallet_rpc(self.node.createwallet("recipient")["name"])
+        to = recipient_wallet.getnewaddress()
         value = 1
         self.log.info("First, make a sending transaction, created using `walletcreatefundedpsbt` (anyone can initiate this)...")
-        psbt = participants["multisigs"][0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, feeRate=0.00010)
+        psbt = multisigs[0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, feeRate=0.00010)
 
         psbts = []
         self.log.info("Now at least M users check the psbt with decodepsbt and (if OK) signs it with walletprocesspsbt...")
         for m in range(self.M):
-            signers_multisig = participants["multisigs"][m]
+            signers_multisig = multisigs[m]
             self._check_psbt(psbt["psbt"], to, value, signers_multisig)
-            signing_wallet = participants["signers"][m]
+            signing_wallet = signers[m]
             partially_signed_psbt = signing_wallet.walletprocesspsbt(psbt["psbt"])
             psbts.append(partially_signed_psbt["psbt"])
 
@@ -130,23 +122,23 @@ class WalletMultisigDescriptorPSBTTest(BitcoinTestFramework):
 
         self.log.info("Check that balances are correct after the transaction has been included in a block.")
         self.generate(self.node, 1)
-        assert_approx(participants["multisigs"][0].getbalance(), deposit_amount - value, vspan=0.001)
-        assert_equal(participants["signers"][self.N - 1].getbalance(), value)
+        assert_approx(multisigs[0].getbalance(), deposit_amount - value, vspan=0.001)
+        assert_equal(recipient_wallet.getbalance(), value)
 
         self.log.info("Send another transaction from the multisig, this time with a daisy chained signing flow (one after another in series)!")
-        psbt = participants["multisigs"][0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, feeRate=0.00010)
+        psbt = multisigs[0].walletcreatefundedpsbt(inputs=[], outputs={to: value}, feeRate=0.00010)
         for m in range(self.M):
-            signers_multisig = participants["multisigs"][m]
+            signers_multisig = multisigs[m]
             self._check_psbt(psbt["psbt"], to, value, signers_multisig)
-            signing_wallet = participants["signers"][m]
+            signing_wallet = signers[m]
             psbt = signing_wallet.walletprocesspsbt(psbt["psbt"])
             assert_equal(psbt["complete"], m == self.M - 1)
         coordinator_wallet.sendrawtransaction(psbt["hex"])
 
         self.log.info("Check that balances are correct after the transaction has been included in a block.")
         self.generate(self.node, 1)
-        assert_approx(participants["multisigs"][0].getbalance(), deposit_amount - (value * 2), vspan=0.001)
-        assert_equal(participants["signers"][self.N - 1].getbalance(), value * 2)
+        assert_approx(multisigs[0].getbalance(), deposit_amount - (value * 2), vspan=0.001)
+        assert_equal(recipient_wallet.getbalance(), value * 2)
 
 
 if __name__ == "__main__":
