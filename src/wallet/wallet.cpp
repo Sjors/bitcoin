@@ -2034,6 +2034,31 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     }
     const PrecomputedTransactionData& txdata = *txdata_res;
 
+    // Register the descriptor with connected external signers on first use,
+    // when the transaction spends from it. If that fails, signing proceeds
+    // without a registration.
+    if (options.sign) {
+        bool spends_from_candidate{false};
+        for (const PSBTInput& input : psbtx.inputs) {
+            CTxOut utxo;
+            if (PSBTInputSigned(input) || !input.GetUTXO(utxo)) continue;
+            for (ScriptPubKeyMan* spk_man : GetScriptPubKeyMans(utxo.scriptPubKey)) {
+                auto* candidate{dynamic_cast<ExternalSignerScriptPubKeyMan*>(spk_man)};
+                if (candidate && IsCandidateForDescriptorRegistration(*candidate)) spends_from_candidate = true;
+            }
+        }
+        if (spends_from_candidate) {
+            try {
+                if (const auto registered{RegisterDescriptor(/*name=*/std::nullopt, /*skip_registered=*/true)}; !registered) {
+                    WalletLogPrintf("Could not register descriptor with external signer: %s", util::ErrorString(registered).original);
+                }
+            } catch (const std::runtime_error& e) {
+                // The signer command failed to run or exited non-zero.
+                WalletLogPrintf("Could not register descriptor with external signer: %s", e.what());
+            }
+        }
+    }
+
     // One signing pass: dispatch any registered descriptor first
     // (covers all of this wallet's related descriptors at once), then
     // every remaining ScriptPubKeyMan. Returns either a PSBTError or
@@ -2710,15 +2735,28 @@ util::Result<void> CWallet::DisplayAddress(const CTxDestination& dest)
         if (IsCandidateForDescriptorRegistration(*signer_spk_man)) {
             ExternalSigner* matching_signer{nullptr};
             const ExternalSignerRegistration* matching_registration{nullptr};
-            for (auto& signer : *signers) {
-                for (const auto& entry : m_external_signer_registrations) {
-                    if (entry.fingerprint == signer.m_fingerprint) {
-                        matching_signer = &signer;
-                        matching_registration = &entry;
-                        break;
+            const auto find_registered_signer{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+                for (auto& signer : *signers) {
+                    for (const auto& entry : m_external_signer_registrations) {
+                        if (entry.fingerprint == signer.m_fingerprint) {
+                            matching_signer = &signer;
+                            matching_registration = &entry;
+                            return;
+                        }
                     }
                 }
-                if (matching_signer) break;
+            }};
+            find_registered_signer();
+            if (!matching_signer) {
+                // Register the descriptor on first use.
+                const auto registered{RegisterDescriptor(/*name=*/std::nullopt, /*skip_registered=*/true)};
+                if (registered) find_registered_signer();
+                // The fallback below asks the signer to display a descriptor
+                // inferred from the script. For Taproot that is a single key
+                // descriptor of the output key, which no signer recognizes.
+                if (!matching_signer && std::holds_alternative<WitnessV1Taproot>(dest)) {
+                    return util::Error{registered ? _("Descriptor is not registered with a connected external signer") : util::ErrorString(registered)};
+                }
             }
             if (matching_signer) {
                 const auto index{signer_spk_man->GetScriptPubKeyIndex(scriptPubKey)};
@@ -2810,7 +2848,7 @@ util::Result<std::string> CWallet::GetRegistrationDescriptor(const std::optional
     return util::Error{_("No stored multipath descriptor found for registration")};
 }
 
-util::Result<std::vector<ExternalSignerRegistration>> CWallet::RegisterDescriptor(const std::optional<std::string>& name)
+util::Result<std::vector<ExternalSignerRegistration>> CWallet::RegisterDescriptor(const std::optional<std::string>& name, bool skip_registered)
 {
     const std::string descriptor_name{name.value_or(m_name)};
 
@@ -2832,6 +2870,11 @@ util::Result<std::vector<ExternalSignerRegistration>> CWallet::RegisterDescripto
         // prompts independently and returns its own opaque registration.
         std::vector<ExternalSignerRegistration> registrations;
         for (auto& signer : *signers) {
+            bool registered{false};
+            for (const auto& entry : m_external_signer_registrations) {
+                if (entry.fingerprint == signer.m_fingerprint) registered = true;
+            }
+            if (skip_registered && registered) continue;
             util::Result<std::string> res{signer_spk_man->RegisterDescriptor(signer, descriptor_name, *descriptor)};
             if (!res) return util::Error{util::ErrorString(res)};
 

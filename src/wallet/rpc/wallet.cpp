@@ -1163,7 +1163,9 @@ RPCMethod registerdescriptor()
 {
     return RPCMethod{
         "registerdescriptor",
-        "Register the wallet's multipath descriptor on all connected external signers and store the results.",
+        "Register the wallet's multipath descriptor on all connected external signers and store the results.\n"
+        "Displaying an address with walletdisplayaddress or signing a transaction does this automatically\n"
+        "for connected signers that have no registration yet. Use this call to register before first use, or again.\n",
         {
             {"name", RPCArg::Type::STR, RPCArg::DefaultHint{"wallet name"}, "Descriptor name to display on the device"},
         },

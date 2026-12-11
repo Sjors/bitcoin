@@ -683,7 +683,9 @@ RPCMethod walletdisplayaddress()
 {
     return RPCMethod{
         "walletdisplayaddress",
-        "Display address on an external signer for verification.",
+        "Display address on an external signer for verification.\n"
+        "If the address belongs to a descriptor that requires registration, such as a MuSig2 or multisig descriptor,\n"
+        "and a connected signer has no registration yet, this first registers the descriptor (see registerdescriptor).\n",
         {
             {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "bitcoin address to display"},
         },

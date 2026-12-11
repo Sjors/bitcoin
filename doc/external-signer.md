@@ -76,6 +76,20 @@ This constructs a PSBT and prompts your external signer to sign (will fail if it
 {"complete": true, "txid": "<txid>"}
 ```
 
+### Descriptors with multiple keys
+
+Hardware wallets generally require a descriptor with more than one key, such as `tr(musig(...))`, a `tr()` descriptor with script leaves or `wsh(multi(...))`, to be registered before they display its addresses or sign for it. The wallet stores the registration that the device returns.
+
+Bitcoin Core registers the wallet's descriptor automatically the first time `walletdisplayaddress` is called for one of its addresses, or the first time a transaction that spends from it is signed. Expect an additional prompt on the device at that point, asking to approve the descriptor. Carefully compare it to the descriptor that was imported in the wallet. Each connected device that has no registration yet is asked.
+
+To register before first use, or to register again, call:
+
+```sh
+bitcoin-cli -rpcwallet=<walletname> registerdescriptor
+```
+
+The stored registrations are listed under `external_signer_registrations` in the result of `getwalletinfo`.
+
 ## Signer API
 
 In order to be compatible with Bitcoin Core, any signer command should conform to the specification below. This specification is subject to change. Ideally a BIP should propose a standard so that other wallets can also make use of it.
@@ -213,6 +227,36 @@ If `<descriptor>` contains an xpub, the command MUST fail if it does not match t
 
 The command MAY complain if `--chain` is set to a test-network, but the BIP32 coin-type is not `1h` (and vice versa).
 
+### `registerdescriptor` (optional)
+
+Usage:
+```sh
+<cmd> --fingerprint <fingerprint> --chain <name> registerdescriptor <name> <descriptor>
+```
+
+Registers `<descriptor>` with the device under `<name>`. The descriptor combines the receive and change chains in a multipath expression, for example `tr(musig([00000000/87h/1h/0h]tpub...,[00000001/87h/1h/0h]tpub...)/<0;1>/*)`.
+
+The command MUST return an object containing `{"registration": "<registration>"}`, or `{"error": "<message>"}` on failure. Bitcoin Core stores `<registration>` without interpreting it and passes it back in the commands below. It MUST NOT contain whitespace.
+
+The command SHOULD fail if the user does not approve the descriptor on the device.
+
+### `displayaddress` with a registration (optional)
+
+Usage:
+```sh
+<cmd> --fingerprint <fingerprint> --chain <name> displayaddress --registration <registration> --index <index> --multipath-index <multipath index>
+```
+
+Displays the address at `<index>` of the registered descriptor. `<multipath index>` selects the chain: `0` for receive and `1` for change.
+
+The command MUST return an object containing `{"address": "[the address]"}`.
+
+### `signtx` with a registration (optional)
+
+`signtx <base64-encoded psbt> --registration <registration>` signs with the registered descriptor. The requirements for `signtx` above apply.
+
+For a `musig()` descriptor the command is called once per signing round. The first call SHOULD add the public nonce of the device to the PSBT and the second its partial signature.
+
 ## How Bitcoin Core uses the Signer API
 
 The `enumeratesigners` RPC calls `<cmd> enumerate`, skips duplicate entries with the same `fingerprint`, and maps the optional `model` field to the RPC `name` field.
@@ -226,5 +270,9 @@ The `createwallet` RPC calls:
 It then imports descriptors for all supported address types, in a BIP44/49/84/86 compatible manner.
 
 The `walletdisplayaddress` RPC obtains the inferred descriptor for the provided address. It then calls `<cmd> --fingerprint 00000000 --chain <name> displayaddress --desc <descriptor>`.
+
+If the address belongs to a descriptor with multiple keys, it instead looks up the stored registration of a connected signer. If there is none, it first calls `<cmd> --fingerprint 00000000 --chain <name> registerdescriptor <wallet name> <descriptor>` for each connected signer without one and stores the results. It then calls `<cmd> --fingerprint 00000000 --chain <name> displayaddress --registration <registration> --index <index> --multipath-index <0 or 1>`. The `registerdescriptor` RPC makes the same `registerdescriptor` call for all connected signers.
+
+Signing a transaction that spends from such a descriptor registers it in the same way if needed. Bitcoin Core then sends `signtx <psbt> --registration <registration>` over stdin to each connected signer that has a registration, instead of `signtx <psbt>`. If registration fails, the reason is logged and signing proceeds without a registration.
 
 For external-signer wallets, spending uses `send` or `sendall`, and fee-bumping uses `bumpfee`. Bitcoin Core builds a PSBT, adds key origin information, checks whether any input key origin fingerprint matches the signer, calls `<cmd> --stdin --fingerprint 00000000 --chain <name>`, and sends `signtx <psbt>` over stdin. If signatures are sufficient, it finalizes the transaction and, for broadcasting RPCs, broadcasts it. If signing cannot complete, the call fails with an error. For manual fee-bumping, use `psbtbumpfee` to obtain a PSBT for signing.

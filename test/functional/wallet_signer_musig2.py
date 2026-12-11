@@ -47,6 +47,7 @@ class WalletSignerMuSig2Test(BitcoinTestFramework):
         self._init_mock_node()
         self._setup_device_wallet()
         self.test_create_wallet()
+        self.test_display_registers()
         self.test_register()
         self.test_display_address()
         self.test_registered_musig2()
@@ -125,6 +126,26 @@ class WalletSignerMuSig2Test(BitcoinTestFramework):
         assert_equal(len(active_musig), 2)
         for descriptor in active_musig:
             assert_equal(descriptor["multipath_descriptor"], self.musig_descriptor)
+
+    def test_display_registers(self):
+        self.log.info('Display an address from the unregistered MuSig2 descriptor')
+        hww_musig = self.nodes[1].get_wallet_rpc('hww_musig')
+        assert_equal(hww_musig.getwalletinfo()["external_signer_registrations"], [])
+
+        # The first display registers the descriptor with the device and
+        # then dispatches through DisplayAddressRegistered.
+        addr = hww_musig.getnewaddress(address_type="bech32m")
+        mock_display_path = os.path.join(self.nodes[1].cwd, "mock_displayaddress")
+        with open(mock_display_path, "w") as f:
+            f.write(addr)
+        assert_equal(hww_musig.walletdisplayaddress(addr), {"address": addr})
+        os.remove(mock_display_path)
+
+        registrations = hww_musig.getwalletinfo()["external_signer_registrations"]
+        assert_equal(len(registrations), 1)
+        assert_equal(registrations[0]["fingerprint"], self.device_fingerprint)
+        registration = json.loads(base64.b64decode(registrations[0]["registration"]))
+        assert_equal(registration["descriptor"], self.musig_descriptor)
 
     def test_register(self):
         self.log.info('Register the MuSig2 descriptor')
@@ -323,25 +344,26 @@ class WalletSignerMuSig2Test(BitcoinTestFramework):
             }])
             assert_equal(res[0]["success"], True)
 
-        # registerdescriptor fans out: one registration per device.
-        hww.registerdescriptor()
-        info = hww.getwalletinfo()
-        assert_equal(len(info["external_signer_registrations"]), 2)
-        assert_equal({entry["fingerprint"] for entry in info["external_signer_registrations"]},
-                     {device_a['fingerprint'], device_b['fingerprint']})
+        assert_equal(hww.getwalletinfo()["external_signer_registrations"], [])
 
         # Fund the aggregated address.
         addr = hww.getnewaddress(address_type="bech32m")
         self.def_wallet.sendtoaddress(addr, 1)
         self.generate(self.nodes[0], 1, sync_fun=self.sync_except_mock)
 
-        # Single RPC: round 1 fan-out + round 2 retry fan-out + finalize
-        # all happen inside walletprocesspsbt.
+        # Single RPC: registration + round 1 fan-out + round 2 retry fan-out
+        # + finalize all happen inside walletprocesspsbt.
         dest = self.def_wallet.getnewaddress(address_type="bech32m")
         psbt = hww.walletcreatefundedpsbt(inputs=[], outputs=[{dest: 0.5}],
                                           options={"change_type": "bech32m"})["psbt"]
         proc = hww.walletprocesspsbt(psbt=psbt)
         assert_equal(proc["complete"], True)
+        # Signing an unregistered descriptor first registers it, which
+        # fans out: one registration per device.
+        info = hww.getwalletinfo()
+        assert_equal(len(info["external_signer_registrations"]), 2)
+        assert_equal({entry["fingerprint"] for entry in info["external_signer_registrations"]},
+                     {device_a['fingerprint'], device_b['fingerprint']})
         # Both devices were invoked. The fan-out iterates signers in
         # order: round 1 calls each (collecting nonces, with the second
         # also producing a partial sig once both nonces are present);

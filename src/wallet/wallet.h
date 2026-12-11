@@ -584,8 +584,15 @@ public:
      */
     util::Result<std::string> GetRegistrationDescriptor(const std::optional<std::pair<DescriptorScriptPubKeyMan&, DescriptorScriptPubKeyMan&>>& spk_pair) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
-    /** Register a descriptor on all connected external signers and persist the results. */
-    util::Result<std::vector<ExternalSignerRegistration>> RegisterDescriptor(const std::optional<std::string>& name) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * Register a descriptor on all connected external signers and persist the results.
+     *
+     * @param[in] name            Descriptor name to display on the device, defaults to the wallet name.
+     * @param[in] skip_registered Leave out signers that already have a registration.
+     *
+     * @return the new registrations.
+     */
+    util::Result<std::vector<ExternalSignerRegistration>> RegisterDescriptor(const std::optional<std::string>& name, bool skip_registered = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     bool IsLockedCoin(const COutPoint& output) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void LoadLockedCoin(const COutPoint& coin, bool persistent) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
