@@ -56,6 +56,7 @@ class MultisigWizardTest(BitcoinTestFramework):
             self.test_cli_creation_cancellation()
             self.test_cli_sharing()
             self.test_cli_timelocked_fallbacks()
+            self.test_cli_signer_set_fallbacks()
             if self.is_external_signer_compiled():
                 self.test_external_musig_cli()
 
@@ -203,6 +204,14 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert f"sortedmulti_a(2,{paths})" in taproot
         assert_equal(len(wallet.getdescriptorinfo(taproot)["multipath_expansion"]), 2)
 
+        one_of_three = self.wizard.assemble(wallet, setup, threshold=1, address_type="bech32m")
+        assert "multi_a(" not in one_of_three
+        for key in keys:
+            assert_equal(one_of_three.count(f"pk({key}/<0;1>/*)"), 1)
+        policy = self.wizard.analyze_descriptor(wallet, one_of_three)
+        assert_equal(policy["keys"], keys)
+        assert policy["script_paths"][0].use_signer_sets
+
         for threshold in [1, len(keys)]:
             assert self.wizard.assemble(wallet, setup, threshold)
 
@@ -236,6 +245,20 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert_raises_message(ValueError, "Every Taproot script path must use the same signer keys",
                               self.wizard.analyze_descriptor, wallet, mismatched_tree)
 
+        internal = f"musig({','.join(keys)}){suffix}"
+        first_pair = f"sortedmulti_a(2,{keys[0]}{suffix},{keys[1]}{suffix})"
+        second_pair = f"sortedmulti_a(2,{keys[0]}{suffix},{keys[2]}{suffix})"
+        incomplete = f"tr({internal},{{{first_pair},{second_pair}}})"
+        assert_raises_message(ValueError, "must include every signer combination exactly once",
+                              self.wizard.analyze_descriptor, wallet, incomplete)
+
+        # Descriptors produced before splitting 1-of-N paths are still readable.
+        for leaf in [f"sortedmulti_a(1,{paths})", f"and_v(v:older(2),multi_a(1,{paths}))"]:
+            policy = self.wizard.analyze_descriptor(wallet, f"tr({internal},{leaf})")
+            assert_equal(policy["keys"], keys)
+            assert_equal(policy["script_paths"][0].threshold, 1)
+            assert not policy["script_paths"][0].use_signer_sets
+
         # TR descriptors generate same address regardless of key ordering
         reordered = descsum_create(
             f"tr(musig({','.join(reversed(keys))}){suffix},sortedmulti_a(2,{paths}))")
@@ -248,7 +271,7 @@ class MultisigWizardTest(BitcoinTestFramework):
         for bad, expected in [
                 (f"wpkh({keys[0]}{suffix})", "Not a wsh() or tr() descriptor"),
                 (f"wsh(multi(2,{paths}))", "Expected sortedmulti(...)"),
-                (f"tr(musig({','.join(keys)}){suffix},{{sortedmulti_a(2,{paths}),pk({keys[0]}{suffix})}})", "Expected sortedmulti_a(...)"),
+                (f"tr(musig({','.join(keys)}){suffix},{{sortedmulti_a(2,{paths}),pk({keys[0]}{suffix})}})", "Every Taproot script path must use the same signer keys"),
                 (f"wsh(sortedmulti(2,{paths.replace('<0;1>', '0')}))", "does not expand to a receive and a change path")]:
             assert_raises_message(ValueError, expected, self.wizard.analyze_descriptor, wallet, bad)
 
@@ -430,7 +453,7 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert "Range not given" not in output
         assert f"Imported the descriptor into wallet {name!r}" in output
         descriptor = next(line for line in output.splitlines() if line.startswith("tr("))
-        assert descriptor.startswith(f"tr({self.wizard.NUMS_H},sortedmulti_a(")
+        assert descriptor.startswith(f"tr({self.wizard.NUMS_H},{{pk(")
         destination = self.node.get_wallet_rpc(name)
         receive, change = destination.deriveaddresses(descriptor, 0)
         assert_equal(destination.getnewaddress(address_type="bech32m"), receive[0])
@@ -543,8 +566,9 @@ class MultisigWizardTest(BitcoinTestFramework):
         assert "The Bitcoin Core GUI cannot spend through timelocked script paths." in output
         descriptor = next(line for line in output.splitlines() if line.startswith("tr(musig("))
         assert "sortedmulti_a(2," in descriptor
-        assert f"and_v(v:older({max_relative}),multi_a(1," in descriptor
-        assert f"and_v(v:after({absolute_time}),multi_a(1," in descriptor
+        assert_equal(descriptor.count(f"and_v(v:older({max_relative}),pk("), 2)
+        assert_equal(descriptor.count(f"and_v(v:after({absolute_time}),pk("), 2)
+        assert "multi_a(1," not in descriptor
         policy = self.wizard.analyze_descriptor(self.node, descriptor)
         assert_equal(policy["script_paths"], [
             self.wizard.ScriptPath(2),
@@ -580,6 +604,8 @@ class MultisigWizardTest(BitcoinTestFramework):
             )
             result = wallet.walletprocesspsbt(psbt)
             assert result["complete"], result
+            witness = self.node.decoderawtransaction(result["hex"])["vin"][0]["txinwitness"]
+            assert_equal(len(witness), 3)  # Signature, pk() script and control block.
             return result["hex"]
 
         relative = sign_fallback(relative_txid, 2, 0)
@@ -598,6 +624,54 @@ class MultisigWizardTest(BitcoinTestFramework):
             self.node.sendrawtransaction(timestamp)
         finally:
             self.node.setmocktime(0)
+
+    def test_cli_signer_set_fallbacks(self):
+        self.log.info("Choose both 2-of-3 fallback layouts and spend using a split leaf")
+        coordinator = "Split Fallback Coordinator"
+        signer_name = "Third Split Signer"
+        signer = self.node.get_wallet_rpc(self.wizard.create_wallet(self.node, signer_name))
+        third_key = self.wizard.generate_key(signer)
+        output = self.run_cli([
+            "1", "0", coordinator, "2", "2", "y",
+            "2", self.keys[0], "n", "2", self.keys[1], "n",
+            "y", "2", third_key, "n", "n",
+            "y", "", "", "",
+            "y", "2", "", "2", "2",
+            "y", "2", "2", "100000", "",
+            "n", "", "y", "n",
+        ])
+        assert "One leaf per signer set (3 leaves, reveals only the signing keys)" in output
+        assert "3 leaves, one per signer set." in output
+        descriptor = next(line for line in output.splitlines() if line.startswith("tr(musig("))
+        assert_equal(descriptor.count("and_v(v:older(2),multi_a(2,"), 3)
+        assert_equal(descriptor.count("and_v(v:after(100000),multi_a(2,"), 1)
+        policy = self.wizard.analyze_descriptor(self.node, descriptor)
+        assert policy["script_paths"][1].use_signer_sets
+        assert not policy["script_paths"][2].use_signer_sets
+
+        wallets = sorted(self.node.listwallets())
+        for name in ("Alice", signer_name):
+            joined = self.run_cli(["3", str(wallets.index(name) + 1), descriptor, "n", "y"])
+            assert f"Imported the descriptor into wallet {name!r}." in joined
+        address = signer.getnewaddress(address_type="bech32m")
+        funder = self.node.get_wallet_rpc(self.default_wallet_name)
+        mining_address = funder.getnewaddress()
+        self.generatetoaddress(self.node, 101, mining_address)
+        txid = funder.sendtoaddress(address, 0.01)
+        self.generatetoaddress(self.node, 2, mining_address)
+        (coin,) = signer.listunspent(addresses=[address])
+        psbt = self.node.createpsbt(
+            [{"txid": txid, "vout": coin["vout"], "sequence": 2}],
+            [{funder.getnewaddress(): 0.009}],
+        )
+        partial = self.node.get_wallet_rpc("Alice").walletprocesspsbt(psbt)["psbt"]
+        signed = signer.walletprocesspsbt(partial)
+        assert signed["complete"], signed
+        witness = self.node.decoderawtransaction(signed["hex"])["vin"][0]["txinwitness"]
+        assert_equal(len(witness), 4)  # Two signatures, script and control block.
+        script = self.node.decodescript(witness[-2])["asm"]
+        assert_equal(script.count("OP_CHECKSIGADD"), 1)
+        self.node.sendrawtransaction(signed["hex"])
 
     def test_external_musig_cli(self):
         self.log.info("Set up key-path-only MuSig2 with both manual and connected external keys")
@@ -691,7 +765,7 @@ else:
             "3", "1", "",
             "y", "1", "",
             "y", "2", self.keys[0], "n",
-            "n", "y", "2", "", "", "n",
+            "n", "y", "2", "", "", "", "n",
             "1", "y", "y", "n",
         ], "--hwi", shlex.join([sys.executable, str(mock_hwi)]))
         assert f"{name!r} ({len(original_descriptors)} descriptors, private keys enabled)" in device_output

@@ -6,11 +6,12 @@
 
 import argparse
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from getpass import getpass
-from itertools import count
+from itertools import combinations, count
 import json
+from math import comb
 from pathlib import Path
 import re
 import shlex
@@ -49,6 +50,9 @@ MULTIPATH_SUFFIX = "/<0;1>/*"
 DEFAULT_KEYPOOL_SIZE = 1000
 # Miniscript after() requires a positive signed 32-bit value.
 MAX_ABSOLUTE_LOCKTIME = (1 << 31) - 1
+# Core expands the leaves for each keypool entry. Bound the total key
+# occurrences in a fallback before building a combinatorial tree.
+MAX_FALLBACK_KEY_OCCURRENCES = 10_000
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,8 @@ class ScriptPath:
     threshold: int
     lock: str | None = None
     locktime: int = 0
+    # Leaf layout doesn't change the spending conditions.
+    use_signer_sets: bool = field(default=False, compare=False)
 
 
 def check_script_path(path, key_count):
@@ -182,23 +188,39 @@ def build_descriptor(keys, threshold, address_type, *, key_path_only=False, use_
     """Build the descriptor string, without its checksum."""
     if key_path_only:
         return f"tr(musig({','.join(keys)}){MULTIPATH_SUFFIX})"
-    paths = ",".join(f"{key}{MULTIPATH_SUFFIX}" for key in keys)
+    ranged_keys = [f"{key}{MULTIPATH_SUFFIX}" for key in keys]
     if address_type == "bech32":
         # An RPC using CreateMultisigDescriptor() from #36143 could build
         # and checksum this descriptor.
-        return f"wsh(sortedmulti({threshold},{paths}))"
+        return f"wsh(sortedmulti({threshold},{','.join(ranged_keys)}))"
     internal = f"musig({','.join(keys)}){MULTIPATH_SUFFIX}" if use_musig else NUMS_H
     if script_paths is None:
         script_paths = [ScriptPath(threshold)]
+    branches = [build_script_path(path, ranged_keys) for path in script_paths]
+    return f"tr({internal},{build_taproot_tree(branches)})"
+
+
+def build_script_path(path, keys):
+    if path.threshold == 1 or path.use_signer_sets:
+        if comb(len(keys), path.threshold) * path.threshold > MAX_FALLBACK_KEY_OCCURRENCES:
+            raise ValueError("Too many signer combinations for a single fallback. Use one multisig leaf.")
+        signer_sets = combinations(keys, path.threshold)
+    else:
+        signer_sets = [keys]
+
     leaves = []
-    for path in script_paths:
-        if path.lock is None:
-            leaves.append(f"sortedmulti_a({path.threshold},{paths})")
+    for signers in signer_sets:
+        if len(signers) == 1:
+            script = f"pk({signers[0]})"
         else:
             # Miniscript supports multi_a(), while sortedmulti_a() is a
             # standalone Taproot leaf descriptor.
-            leaves.append(f"and_v(v:{path.lock}({path.locktime}),multi_a({path.threshold},{paths}))")
-    return f"tr({internal},{build_taproot_tree(leaves)})"
+            multisig = "multi_a" if path.lock is not None else "sortedmulti_a"
+            script = f"{multisig}({path.threshold},{','.join(signers)})"
+        if path.lock is not None:
+            script = f"and_v(v:{path.lock}({path.locktime}),{script})"
+        leaves.append(script)
+    return build_taproot_tree(leaves)
 
 
 def assemble(rpc, setup, threshold, address_type="bech32", *, key_path_only=False, use_musig=True, script_paths=None):
@@ -256,12 +278,13 @@ def parse_multi(expression, node):
         raise ValueError(f"Threshold is not a number: {threshold}")
     if len(keys) < 2:
         raise ValueError("A multisig requires at least 2 keys")
-    stripped = []
-    for key in keys:
-        if not key.endswith(MULTIPATH_SUFFIX):
-            raise ValueError(f"Key '{key}' does not derive over {MULTIPATH_SUFFIX}")
-        stripped.append(key[:-len(MULTIPATH_SUFFIX)])
-    return int(threshold), stripped
+    return int(threshold), [strip_multipath_suffix(key) for key in keys]
+
+
+def strip_multipath_suffix(key):
+    if not key.endswith(MULTIPATH_SUFFIX):
+        raise ValueError(f"Key '{key}' does not derive over {MULTIPATH_SUFFIX}")
+    return key.removesuffix(MULTIPATH_SUFFIX)
 
 
 def xpub_data(key):
@@ -285,23 +308,59 @@ def taproot_leaves(tree):
 
 def parse_script_path(leaf):
     args = descriptor_args(leaf, "and_v")
-    if args is None:
-        threshold, keys = parse_multi(leaf, "sortedmulti_a")
-        return ScriptPath(threshold), keys
-    if len(args) != 2 or not (lock := re.fullmatch(r"v:(older|after)\(([0-9]+)\)", args[0])):
-        raise ValueError("Expected a single relative or absolute locktime in the Taproot leaf")
-    threshold, keys = parse_multi(args[1], "multi_a")
-    path = ScriptPath(threshold, lock[1], int(lock[2]))
+    lock_type = None
+    locktime = 0
+    if args is not None:
+        if len(args) != 2 or not (lock := re.fullmatch(r"v:(older|after)\(([0-9]+)\)", args[0])):
+            raise ValueError("Expected a single relative or absolute locktime in the Taproot leaf")
+        lock_type, locktime = lock[1], int(lock[2])
+        leaf = args[1]
+
+    single_key = descriptor_args(leaf, "pk")
+    if single_key is not None:
+        (key,) = single_key
+        threshold, keys = 1, [strip_multipath_suffix(key)]
+    else:
+        threshold, keys = parse_multi(leaf, "multi_a" if lock_type is not None else "sortedmulti_a")
+    path = ScriptPath(threshold, lock_type, locktime)
     check_script_path(path, len(keys))
     return path, keys
+
+
+def parse_taproot_paths(tree):
+    """Combine all-signature leaves with the same conditions into a signer-set policy."""
+    paths = []
+    grouped = {}
+    for leaf in taproot_leaves(tree):
+        path, keys = parse_script_path(leaf)
+        if path.threshold == len(keys):
+            if path not in grouped:
+                grouped[path] = []
+                paths.append((path, grouped[path]))
+            grouped[path].append(keys)
+        else:
+            paths.append((path, [keys]))
+
+    for path, signer_sets in paths:
+        keys = list(dict.fromkeys(key for signers in signer_sets for key in signers))
+        if any(len(set(signers)) != len(signers) for signers in signer_sets):
+            raise ValueError("A Taproot script leaf must use distinct signer keys.")
+        if len(signer_sets) > 1:
+            # With unique, equally sized sets, matching the combination count
+            # proves that every signer set is present without enumerating them.
+            unique_sets = {frozenset(signers) for signers in signer_sets}
+            if len(unique_sets) != len(signer_sets) or len(unique_sets) != comb(len(keys), path.threshold):
+                raise ValueError("Split Taproot fallbacks must include every signer combination exactly once.")
+            path = replace(path, use_signer_sets=True)
+        yield path, keys
 
 
 def analyze_descriptor(rpc, descriptor):
     """Extract the spending policy from a shared native SegWit or Taproot descriptor.
 
-    Taproot leaves must all use the same signer keys. The internal key must
-    aggregate those keys or be the NUMS point. An N-of-N MuSig2 descriptor may
-    also use the key path alone.
+    Each Taproot fallback must cover the same set of signers, possibly split
+    across several leaves. The internal key must aggregate those keys or be
+    the NUMS point. A MuSig2 descriptor may also use the key path alone.
     """
     try:
         info = rpc.getdescriptorinfo(descriptor)
@@ -344,10 +403,12 @@ def analyze_descriptor(rpc, descriptor):
         }
     if len(tree) != 2:
         raise ValueError("Expected a Taproot key and a script tree")
-    script_paths, leaf_keys = zip(*(parse_script_path(leaf) for leaf in taproot_leaves(tree[1])))
-    keys = leaf_keys[0]
-    if any(sorted(other) != sorted(keys) for other in leaf_keys[1:]):
+    script_paths, path_keys = zip(*parse_taproot_paths(tree[1]))
+    keys = path_keys[0]
+    if any(sorted(other) != sorted(keys) for other in path_keys[1:]):
         raise ValueError("Every Taproot script path must use the same signer keys.")
+    if len(keys) < 2:
+        raise ValueError("A multisig requires at least 2 keys")
     if participants is not None and sorted(participants) == sorted(keys):
         # MuSigPubkeyProvider sorts the participants before aggregating them
         # (BIP 390), so the order they are written in does not matter.
@@ -756,14 +817,15 @@ def choose_script_path(total, *, first):
     lock = ask_number("Locktime type [1–3, default 1]: ", 1, 3, default=1, cancellable=True)
     if lock is None:
         return None
+    lock_type = "after"
     if lock == 1:
         delay_default = 0 if first else SEQUENCE_LOCKTIME_MASK
-        delay = ask_number(
+        locktime = ask_number(
             f"Relative locktime in blocks [0–{SEQUENCE_LOCKTIME_MASK}, default {delay_default}]: ",
             0, SEQUENCE_LOCKTIME_MASK, default=delay_default, cancellable=True,
         )
-        return None if delay is None else ScriptPath(threshold, "older" if delay else None, delay)
-    if lock == 2:
+        lock_type = "older" if locktime else None
+    elif lock == 2:
         locktime = ask_number(
             f"Absolute block height [1–{LOCKTIME_THRESHOLD - 1}]: ",
             1, LOCKTIME_THRESHOLD - 1, cancellable=True,
@@ -773,7 +835,21 @@ def choose_script_path(total, *, first):
             f"Absolute Unix timestamp [{LOCKTIME_THRESHOLD}–{MAX_ABSOLUTE_LOCKTIME}]: ",
             LOCKTIME_THRESHOLD, MAX_ABSOLUTE_LOCKTIME, cancellable=True,
         )
-    return None if locktime is None else ScriptPath(threshold, "after", locktime)
+    if locktime is None:
+        return None
+
+    layout = 1
+    if 1 < threshold < total:
+        leaves = comb(total, threshold)
+        if leaves * threshold > MAX_FALLBACK_KEY_OCCURRENCES:
+            print(f"This fallback will use one multisig leaf because splitting it would require {leaves:,} leaves.")
+        else:
+            print("1. One multisig leaf")
+            print(f"2. One leaf per signer set ({leaves} leaves, reveals only the signing keys)")
+            layout = ask_number("Fallback layout [1–2, default 1]: ", 1, 2, default=1, cancellable=True)
+            if layout is None:
+                return None
+    return ScriptPath(threshold, lock_type, locktime, use_signer_sets=layout == 2)
 
 
 def choose_spending_policy(address_type, use_musig, total):
@@ -1160,6 +1236,8 @@ def review_and_import(rpc, state, destination_name, destination, created_wallets
         label = "Script-path fallback" if uses_musig else "Script path"
         for number, path in enumerate(paths, 1):
             print(f"{label} {number} requires {path.threshold} of {count} signatures {describe_locktime(path)}.")
+            if path.use_signer_sets:
+                print(f"  {comb(count, path.threshold)} leaves, one per signer set.")
     if timelocked:
         print("The Bitcoin Core GUI cannot spend through timelocked script paths. "
               "Use RPCs or compatible external wallet software.")
