@@ -6,6 +6,7 @@
 
 import importlib
 import os
+import subprocess
 import sys
 
 from test_framework.test_framework import BitcoinTestFramework
@@ -47,6 +48,10 @@ class MultisigWizardTest(BitcoinTestFramework):
         self.test_verify()
         self.test_import()
         self.test_import_second_multisig()
+        if self.is_cli_compiled():
+            self.test_cli_wallet_source()
+            self.test_cli_creation_cancellation()
+            self.test_cli_sharing()
 
     def test_create_participant(self):
         self.log.info("Creating blank participant wallet with private keys")
@@ -322,6 +327,183 @@ class MultisigWizardTest(BitcoinTestFramework):
         second_address = participant.deriveaddresses(descriptor, [1, 1])[0][0]
         participant.encryptwallet("secret")
         assert_equal(participant.getnewaddress(address_type="bech32"), second_address)
+
+        if self.is_cli_compiled():
+            self.test_cli_import(descriptor, first_address)
+
+    def run_cli(self, lines, *args, expected_returncode=0):
+        result = subprocess.run(
+            [sys.executable, self.wizard.__file__, "--bitcoin-cli", self.binary_paths.bitcoincli,
+             "--datadir", str(self.node.datadir_path), "--chain", self.chain, *args],
+            input="".join(f"{line}\n" for line in lines),
+            text=True,
+            capture_output=True,
+            start_new_session=True,
+        )
+        assert result.returncode == expected_returncode, result.stderr
+        return result.stderr if expected_returncode else result.stdout
+
+    def test_cli_import(self, descriptor, first_address):
+        self.log.info("Importing a watch-only descriptor through the wizard CLI")
+        name = "CLI Watcher"
+        unloaded = self.node.createwallet("Unloaded CLI Wallet", blank=True)["name"]
+        self.node.unloadwallet(unloaded)
+        before = self.node.listwalletdir()
+        cancelled = self.run_cli(["3", "0", name, descriptor], expected_returncode=1)
+        assert_equal(cancelled.strip(), "Setup cancelled.")
+        invalid = self.run_cli(["3", "0", name, "invalid"], expected_returncode=1)
+        assert_equal(invalid.strip(), "Error: Paste the full descriptor including its checksum.")
+        skipped = self.run_cli(["3", "0", "Bob", unloaded, name, descriptor, "n", "n"])
+        assert "0. Create a new wallet\n\nUse an existing wallet:\n" in skipped
+        assert_equal(skipped.count("Enter an unused name for the new wallet."), 2)
+        assert "Import skipped." in skipped
+        assert "resume" not in skipped
+        assert_equal(self.node.listwalletdir(), before)
+
+        output = self.run_cli(["3", "0", name, descriptor, "n", "y"])
+        assert f"First receive address: {first_address}" in output, output
+        assert "\n\nAction [1–3]: " in output
+        assert descriptor not in output
+        watcher = self.node.get_wallet_rpc(name)
+        assert_equal(watcher.getwalletinfo()["private_keys_enabled"], False)
+        assert_equal(watcher.getnewaddress(address_type="bech32"), first_address)
+
+        existing_choice = str(sorted(self.node.listwallets()).index(name) + 1)
+        output = self.run_cli(["3", existing_choice, descriptor, "y", "y"])
+        assert f"{name!r} (2 descriptors, watch-only)" in output, output
+        assert descriptor in output
+        assert f"Imported the descriptor into wallet {name!r}" in output, output
+        assert_equal(len(watcher.listdescriptors()["descriptors"]), 2)
+
+    def test_cli_wallet_source(self):
+        self.log.info("Use a loaded wallet's derived key in a new Taproot script-path wallet")
+        source_name = self.node.createwallet("Taproot source", passphrase="source secret")["name"]
+        source_wallet = self.node.get_wallet_rpc(source_name)
+        source_descriptors = source_wallet.listdescriptors()["descriptors"]
+        source_keys = source_wallet.gethdkeys()
+        with WalletUnlock(source_wallet, "source secret"):
+            expected = source_wallet.derivehdkey("m/87h/1h/4h", private=True)
+            pasted = source_wallet.derivehdkey("m/87h/1h/0h")
+
+        name = "New Taproot from a loaded wallet"
+        signing_wallets = sorted(name for name in self.node.listwallets()
+                                 if self.node.get_wallet_rpc(name).getwalletinfo()["private_keys_enabled"])
+        source_choice = str(signing_wallets.index(source_name) + 1)
+        new_inputs = [
+            "1", "0", name, "1", "2", "n",
+            "2", source_choice, "m/87'/1'/4'",
+            "1", f"{pasted['origin']}{pasted['xpub']}",
+            "n", "1", "source secret",
+        ]
+        before = self.node.listwalletdir()
+        cancelled = self.run_cli(new_inputs, expected_returncode=1)
+        assert cancelled.strip().endswith("Setup cancelled.")
+        assert "resume" not in cancelled
+        failed = self.run_cli([*new_inputs, "n", "y", "copy secret", "wrong repeat"], expected_returncode=1)
+        assert "The passphrases do not match." in failed
+        assert "resume" not in failed
+        assert_equal(self.node.listwalletdir(), before)
+
+        output = self.run_cli([*new_inputs, "y", "y", "", "n"])
+        assert "1. Use the newly created wallet's key\n2. Obtain key from existing (loaded) wallet\n" in output
+        assert "3. Paste an xpub" in output
+        assert "Derivation paths in this wallet's descriptors:" in output
+        assert output.count("m/84'/1'/0'") == 1
+        assert output.count("m/86'/1'/0'") == 1
+        assert "Cosigner name" not in output
+        assert "Taproot spending requires the multisig script path." in output
+        assert "\n\nFirst receive address:" in output
+        assert "the following warning is expected" in output.lower()
+        assert "Not all private keys provided." in output
+        assert "Range not given" not in output
+        assert f"Imported the descriptor into wallet {name!r}" in output
+        descriptor = next(line for line in output.splitlines() if line.startswith("tr("))
+        assert descriptor.startswith(f"tr({self.wizard.NUMS_H},sortedmulti_a(")
+        destination = self.node.get_wallet_rpc(name)
+        receive, change = destination.deriveaddresses(descriptor, 0)
+        assert_equal(destination.getnewaddress(address_type="bech32m"), receive[0])
+        assert_equal(destination.getrawchangeaddress("bech32m"), change[0])
+        assert_equal(len(destination.listdescriptors()["descriptors"]), 2)
+        assert all(desc["desc"].count("tprv") == 1 and expected["xprv"] in desc["desc"]
+                   for desc in destination.listdescriptors(private=True)["descriptors"])
+        assert_equal(source_wallet.listdescriptors()["descriptors"], source_descriptors)
+        assert_equal(source_wallet.gethdkeys(), source_keys)
+        assert_equal(source_wallet.getwalletinfo()["unlocked_until"], 0)
+
+    def test_cli_creation_cancellation(self):
+        self.log.info("Report a new wallet only after creating its signing key")
+        name = "Cancelled after key generation"
+        new_key_inputs = ["1", "0", name, "1", "1", "1", "", "1", self.keys[0], "n", "1"]
+        skipped = self.run_cli([*new_key_inputs, "n"])
+        assert "resume" not in skipped
+        assert name not in self.node.listwallets()
+        cancelled = self.run_cli([*new_key_inputs, "y", ""], expected_returncode=1)
+        assert f"Wallet {name!r} was created. Select it to resume setup." in cancelled
+        assert name in self.node.listwallets()
+
+    def test_cli_sharing(self):
+        self.log.info("Obtain a key, exit, reload the wallet, and resume with the shared descriptor")
+        participant = "Shared Descriptor Signer"
+        obtained = self.run_cli([
+            "2", "1", participant, "m/87'/1'/5'", "y", "signer passphrase", "signer passphrase", "2",
+        ])
+        assert "Paste an xpub" not in obtained
+        assert "multisig coordinator or counterparty" in obtained
+        assert "Resume with a shared descriptor" in obtained
+        assert f"Make sure wallet {participant!r} is loaded, then select it." in obtained
+        key = next(line for line in obtained.splitlines() if line.startswith("[") and "]tpub" in line)
+        assert "/87h/1h/5h]" in key
+
+        name = "Pasted Keys"
+        assemble_inputs = ["1", "0", name, "2", "1", "1", self.keys[0], "1", key, "n", "1"]
+        output = self.run_cli([*assemble_inputs, "n", "n", "y"])
+        assert "1-of-2 Native SegWit" in output
+        assert name not in self.node.listwallets()
+        descriptor = next(line for line in output.splitlines() if line.startswith("wsh("))
+        assert output.index(descriptor) > output.index("Share the public descriptor with your cosigners?")
+        previewed = self.run_cli([*assemble_inputs, "", "n", "y"])
+        assert "View the public descriptor? [Y/n]" in previewed
+        assert_equal(previewed.count(descriptor), 1)
+        assert previewed.index(descriptor) < previewed.index("Copy this public descriptor")
+
+        self.node.unloadwallet(participant)
+        assert participant not in self.node.listwallets()
+        self.node.loadwallet(participant)
+        names = sorted(self.node.listwallets())
+        wrong_wallet = self.node.get_wallet_rpc("Bob")
+        original_keys = wrong_wallet.gethdkeys()
+        rejected = self.run_cli(["3", str(names.index("Bob") + 1), descriptor], expected_returncode=1)
+        assert "Load and select the wallet that supplied your public key." in rejected
+        assert_equal(wrong_wallet.gethdkeys(), original_keys)
+
+        choice = str(names.index(participant) + 1)
+        joined = self.run_cli(["3", choice, descriptor, "signer passphrase", "n", "y"])
+        assert key not in joined
+        assert descriptor not in joined
+        assert f"Imported the descriptor into wallet {participant!r}." in joined
+        wallet = self.node.get_wallet_rpc(participant)
+        assert_equal(wallet.getwalletinfo()["unlocked_until"], 0)
+        first_address = wallet.getnewaddress(address_type="bech32")
+        assert f"First receive address: {first_address}" in output
+        assert f"First receive address: {first_address}" in joined
+
+        self.log.info("Use an existing wallet and wait for the descriptor in the same wizard")
+        name = "Existing Shared Descriptor Signer"
+        wallet = self.node.get_wallet_rpc(self.node.createwallet(name)["name"])
+        path = "m/87h/1h/6h"
+        key = self.wizard.generate_key(wallet, master_xpub=self.wizard.copy_source_master(wallet), derivation=path)
+        descriptor = descsum_create(self.wizard.build_descriptor([self.keys[0], key], 2, "bech32"))
+        signing_wallets = sorted(name for name in self.node.listwallets()
+                                 if self.node.get_wallet_rpc(name).getwalletinfo()["private_keys_enabled"])
+        choice = str(signing_wallets.index(name) + 1)
+        inputs = ["2", "2", choice, path]
+        obtained = self.run_cli([*inputs, "2"])
+        assert key in obtained
+        assert f"Make sure wallet {name!r} is loaded, then select it." in obtained
+        joined = self.run_cli([*inputs, "1", descriptor, "n", "y"])
+        assert key in joined
+        assert f"Imported the descriptor into wallet {name!r}." in joined
+        assert_equal(wallet.getnewaddress(address_type="bech32"), wallet.deriveaddresses(descriptor, 0)[0][0])
 
     def test_import_second_multisig(self):
         """A wallet that already holds a multisig can join another one."""
