@@ -71,7 +71,11 @@ def descriptor_args(expression, name):
     if not expression.startswith(prefix) or not expression.endswith(")"):
         return None
 
-    arguments = expression[len(prefix):-1]
+    return split_descriptor_args(expression[len(prefix):-1])
+
+
+def split_descriptor_args(arguments):
+    """Split top-level arguments of a validated descriptor or Taproot tree node."""
     result = []
     depth = 0
     start = 0
